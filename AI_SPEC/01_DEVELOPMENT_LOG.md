@@ -7,7 +7,7 @@
 - 浏览器真实渲染验证手动节点切换、空状态和动态底部文案；390×844 窄屏无横向溢出，节点卡独立滚动。完整布局效果图=`D:\Leslie\Desktop\EX1_v0.4.4_UI.png`。
 - `cargo fmt --check`、`cargo test` 29/29、`pnpm run web:build`、`pnpm tauri build` 均通过；Rust 仅有既有 Linux 常量未使用警告，本次未改动代理与订阅逻辑。
 - 正式 NSIS 已覆盖安装并启动，ProductVersion/FileVersion 均为 0.4.4；真实 KTM 27 节点窗口确认内嵌面板、固定表头和内部滚动条生效，系统代理保持安装前的关闭状态。安装版截图=`D:\Leslie\Desktop\EX1_v0.4.4_installed.png`。
-- 安装包=`D:\Leslie\Desktop\EX1_v0.4.4_x64-setup.exe`，49,894,400 字节，SHA256 `ddb63af0e4a6c7476998bd598b67e914206e08c03c74b2290b357eb2bc000a67`；桌面副本与最终构建产物哈希一致。
+- 安装包=`D:\Leslie\Desktop\EX1_v0.4.4_x64-setup.exe`，49,896,200 字节，SHA256 `c99fba0563186158045e9b2493f451e73b95ac466d7d66fafd99203411156bb4`；桌面副本与合并远端修复后的最终构建产物哈希一致。
 
 ## v0.4.3 提高订阅与节点刷新频次
 - URL 订阅默认自动更新由 60 分钟改为 15 分钟，旧默认 60 分钟通过 v3 标记一次性迁移，自定义其它周期保持不变。
@@ -289,3 +289,7 @@
 - 真实 EdgeTunnel 在临时 1 分钟后台周期中因连接配置变化触发恢复选优，符合失效/变化恢复策略。另用本机静态订阅受控验证普通周期：16:45:58 日志依次记录“全部订阅更新完成，当前节点未变化时不重启核心”和“后台订阅刷新未触发全量选优：当前节点仍有效且连接配置未变化”，期间没有“开始自动选优”。6 小时低频调度由单元测试验证，未实际等待 6 小时；测试后真实订阅、60 分钟间隔和可用代理均已恢复，临时服务器与文件已清理。
 - 安装包：`src-tauri/target/release/bundle/nsis/EX1_0.4.2_x64-setup.exe`，49,900,289 字节，SHA256：`04c6376773aa36209bcd07a69fb4f97c16fded6988411d3b9e7cf4b7bbbdf842`。
 - 已提交 `7c7f6c2` 并发布 `https://github.com/LeslieCoding/EX1/releases/tag/v0.4.2`；Release 资产大小与 SHA256 均与本地一致，latest 已指向 v0.4.2。GitHub Actions run `44051797856` 的前端、Rust 测试和 NSIS 构建全部通过。
+
+## Linux 节点卡片底部对齐（2026-11-27）
+- 节点卡片显式使用 `height: 100%` 填满桌面双栏网格，避免高度只跟随节点内容、右侧底部留空；节点列表保持卡片内部滚动。样式为 Windows/Linux 共用，本轮只构建和验收 Linux。
+- 前端 TypeScript/Vite 构建、正式 Linux DEB 构建与 Rust 26 项测试通过。1088×774 前端预览和真实 WebKitGTK 窗口均确认右侧卡片延伸至内容区底部；恢复 `ex1.service` 后服务为 active，经 `127.0.0.1:38008` 请求真实 HTTPS 返回 204。
