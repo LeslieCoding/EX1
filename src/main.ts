@@ -58,6 +58,7 @@ const elements = {
   subscriptionCount: byId<HTMLSpanElement>('subscription-count'),
   subscriptionList: byId<HTMLDivElement>('subscription-list'),
   nodeList: byId<HTMLDivElement>('node-list'),
+  nodeListSummary: byId<HTMLSpanElement>('node-list-summary'),
   nodeCount: byId<HTMLSpanElement>('node-count'),
   nodesSubtitle: byId<HTMLParagraphElement>('nodes-subtitle'),
   currentNodeName: byId<HTMLHeadingElement>('current-node-name'),
@@ -481,6 +482,10 @@ function renderNodes(): void {
     : '选择订阅后可查看可用节点'
   elements.nodesSubtitle.title = subscription?.name ?? ''
   elements.autoLockNote.hidden = !autoSelect
+  elements.nodeListSummary.textContent = subscription
+    ? `${nodes.length} 个节点 · ${autoSelect ? '自动选择已开启' : '点击节点切换出口'}`
+    : '等待选择订阅'
+  elements.nodeListSummary.title = subscription?.name ?? ''
 
   list.replaceChildren()
   if (initialLoading) {

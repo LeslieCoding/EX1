@@ -174,32 +174,44 @@
           </aside>
 
           <section class="card nodes-card" aria-labelledby="nodes-title">
-            <div class="nodes-header">
-              <div>
-                <div class="nodes-title-row">
-                  <h2 id="nodes-title">节点列表</h2>
-                  <span id="node-count" class="count-badge">0</span>
+            <div class="nodes-card-content">
+              <div class="nodes-header">
+                <div>
+                  <div class="nodes-title-row">
+                    <h2 id="nodes-title">节点列表</h2>
+                    <span id="node-count" class="count-badge">0</span>
+                  </div>
+                  <p id="nodes-subtitle">选择订阅后可查看可用节点</p>
                 </div>
-                <p id="nodes-subtitle">选择订阅后可查看可用节点</p>
+                <button id="refresh-best" class="button secondary refresh-best" type="button" disabled title="重新测速并选择延迟最低的节点">
+                  <svg class="icon"><use href="#i-refresh"></use></svg>
+                  <span id="refresh-best-label">立即选优</span>
+                </button>
               </div>
-              <button id="refresh-best" class="button secondary refresh-best" type="button" disabled title="重新测速并选择延迟最低的节点">
-                <svg class="icon"><use href="#i-refresh"></use></svg>
-                <span id="refresh-best-label">立即选优</span>
-              </button>
-            </div>
 
-            <div id="auto-lock-note" class="auto-lock-note" hidden>
-              <svg class="icon"><use href="#i-spark"></use></svg>
-              <span>自动选择已开启，后台并行测速不会中断当前连接；关闭后可手动选择。</span>
-            </div>
+              <div id="auto-lock-note" class="auto-lock-note" hidden>
+                <svg class="icon"><use href="#i-spark"></use></svg>
+                <span>自动选择已开启，后台并行测速不会中断当前连接；关闭后可手动选择。</span>
+              </div>
 
-            <div class="node-list-header" aria-hidden="true">
-              <span>节点名称</span>
-              <span>协议</span>
-              <span>延迟</span>
-              <span></span>
+              <div class="node-table">
+                <div class="node-list-header" aria-hidden="true">
+                  <span>节点名称</span>
+                  <span>协议</span>
+                  <span>延迟</span>
+                  <span></span>
+                </div>
+                <div id="node-list" class="node-list" role="list" aria-live="polite"></div>
+              </div>
+              <footer class="nodes-footer">
+                <span id="node-list-summary" class="node-list-summary">等待选择订阅</span>
+                <div class="delay-legend" aria-label="延迟状态图例">
+                  <span><i class="legend-dot is-good"></i>≤180 ms</span>
+                  <span><i class="legend-dot is-medium"></i>181–400 ms</span>
+                  <span><i class="legend-dot is-bad"></i>&gt;400 ms</span>
+                </div>
+              </footer>
             </div>
-            <div id="node-list" class="node-list" role="list" aria-live="polite"></div>
           </section>
         </div>
       </main>
