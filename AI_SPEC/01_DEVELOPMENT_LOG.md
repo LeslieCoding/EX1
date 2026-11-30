@@ -8,6 +8,7 @@
 - 真实核心冒烟（独立端口 10818/10819，使用本机真实订阅）：Xray + VLESS 返回 204；Mihomo + Hysteria2 返回 204；Mihomo 固定 + VMess 返回 204。
 - 正式 0.4.5 覆盖安装成功，ProductVersion/FileVersion 均为 0.4.5。通过 WebView2 调试端口驱动应用自身界面完成 7 步实测：固定 Mihomo（VMess）→ `mihomo.exe`、204；固定 Xray（VMess）→ `xray.exe`、204；Xray 偏好 + Hysteria2 → `mihomo.exe`、`Mihomo（自动）`、204；Hysteria2 固定 Mihomo → 同一 PID 不重启、204；自动 + Hysteria2 → 同一 PID、`Mihomo（自动）`；自动 + VMess → `xray.exe`、`Xray（自动）`、204；恢复自动选择后 → 204。日志同步输出「核心=xray，核心偏好=自动」。
 - 安装版截图=`D:\Leslie\Desktop\EX1_v0.4.5_installed.png`；安装包=`D:\Leslie\Desktop\EX1_v0.4.5_x64-setup.exe`，49,885,263 字节，SHA256 `b59eac63a8c8cc9f8b80d6490e847d1512db74ad512e52111db0de0ebb62bed6`。
+- 已提交 `657d0cf` 并发布 `https://github.com/LeslieCoding/EX1/releases/tag/v0.4.5`；Release 资产大小与 SHA256 均与本地一致，匿名 latest 已返回 v0.4.5。GitHub Actions run `46473826698`（8m42s）的格式检查、Rust 测试、前端构建、NSIS 构建与上传全部通过。
 
 ## v0.4.4 节点工作区重新设计
 - 桌面双栏按较高内容同高，右侧节点卡与左侧订阅卡底部对齐；节点区域改为完整工作区，包含独立内嵌面板、固定表头、滚动列表及底部状态与延迟图例，消除右下方无边界空白。
