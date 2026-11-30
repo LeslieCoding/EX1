@@ -1,5 +1,5 @@
 use crate::{
-    models::{Node, PersistedState, PublicState},
+    models::{CoreKind, Node, PersistedState, PublicState},
     tun,
 };
 use anyhow::{Context, Result, anyhow};
@@ -142,6 +142,7 @@ impl RuntimeState {
             self.running,
             self.last_error.clone(),
             self.update.clone(),
+            self.running.then_some(CoreKind::Mihomo),
         );
         let status = crate::system_proxy::status();
         public.system_proxy_enabled = status.enabled;

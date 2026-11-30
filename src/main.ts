@@ -24,6 +24,9 @@ interface UpdateInfo {
   available: boolean
 }
 
+type CorePreference = 'auto' | 'xray' | 'mihomo'
+type CoreKind = 'xray' | 'mihomo'
+
 interface AppState {
   subscriptions: Subscription[]
   current_subscription: string | null
@@ -38,6 +41,8 @@ interface AppState {
   proxy_port: number
   update_interval_min: number
   auto_update: boolean
+  core_preference: CorePreference
+  active_core: CoreKind | null
   update: UpdateInfo | null
   running: boolean
   last_error: string | null
@@ -72,6 +77,8 @@ const elements = {
   autoStartToggle: byId<HTMLInputElement>('auto-start-toggle'),
   silentStartToggle: byId<HTMLInputElement>('silent-start-toggle'),
   tunToggle: byId<HTMLInputElement>('tun-toggle'),
+  coreSelect: byId<HTMLSelectElement>('core-select'),
+  coreStatus: byId<HTMLElement>('core-status'),
   proxyPort: byId<HTMLInputElement>('proxy-port'),
   updateInterval: byId<HTMLSelectElement>('update-interval'),
   autoUpdateToggle: byId<HTMLInputElement>('auto-update-toggle'),
@@ -290,6 +297,26 @@ function createEmptyState(
   return empty
 }
 
+function coreStatusLabel(state: AppState | null): string {
+  if (state === null) return '—'
+  const preference = state.core_preference ?? 'auto'
+  if (!state.running) {
+    return preference === 'auto' ? '未运行 · 自动' : preference === 'xray' ? '未运行 · Xray' : '未运行 · Mihomo'
+  }
+  if (state.tun_enabled) return 'Mihomo（TUN）'
+  if (state.active_core === 'mihomo') {
+    return preference === 'mihomo' ? 'Mihomo（固定）' : 'Mihomo（自动）'
+  }
+  if (state.active_core === 'xray') {
+    return preference === 'xray' ? 'Xray（固定）' : 'Xray（自动）'
+  }
+  return 'Mihomo（自动）'
+}
+
+function activeCoreShortName(state: AppState): string {
+  return state.active_core === 'xray' ? 'Xray' : 'Mihomo'
+}
+
 function renderStatus(): void {
   elements.appStatus.className = 'status-pill'
   if (initialLoading) {
@@ -300,7 +327,7 @@ function renderStatus(): void {
     elements.appStatusText.textContent = '连接失败'
   } else if (appState.running) {
     elements.appStatus.classList.add('is-running')
-    elements.appStatusText.textContent = '核心运行中'
+    elements.appStatusText.textContent = `核心运行中 · ${activeCoreShortName(appState)}`
   } else {
     elements.appStatusText.textContent = '核心未运行'
   }
@@ -347,6 +374,11 @@ function renderConnection(): void {
         : systemProxyEnabled
           ? `系统代理已开启 · ${state?.system_proxy_address ?? `127.0.0.1:${state?.proxy_port ?? 10808}`}`
           : '系统代理当前已关闭；核心状态与开关均按系统真实状态显示'
+
+  elements.coreStatus.textContent = coreStatusLabel(state)
+  elements.coreStatus.classList.toggle('is-active', Boolean(state?.running))
+  elements.coreSelect.value = state?.core_preference ?? 'auto'
+  elements.coreSelect.disabled = !canInteract()
 
   elements.autoSelectToggle.checked = state?.auto_select ?? false
   elements.autoSelectToggle.disabled = !canInteract()
@@ -659,6 +691,12 @@ elements.silentStartToggle.addEventListener('change', () => {
 elements.tunToggle.addEventListener('change', () => {
   const enabled = elements.tunToggle.checked
   void runCommand('tun', 'set_tun_enabled', { enabled }, enabled ? 'TUN 全局模式已开启' : 'TUN 全局模式已关闭，已恢复原代理')
+})
+
+elements.coreSelect.addEventListener('change', () => {
+  const preference = elements.coreSelect.value as CorePreference
+  const label = preference === 'auto' ? '自动（按节点协议）' : preference === 'xray' ? 'Xray' : 'Mihomo'
+  void runCommand('core', 'set_core_preference', { preference }, `代理核心已切换为 ${label}`)
 })
 
 elements.proxyPort.addEventListener('change', () => {

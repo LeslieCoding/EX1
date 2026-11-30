@@ -16,6 +16,49 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CorePreference {
+    #[default]
+    Auto,
+    Xray,
+    Mihomo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoreKind {
+    Xray,
+    Mihomo,
+}
+
+impl CoreKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xray => "xray",
+            Self::Mihomo => "mihomo",
+        }
+    }
+}
+
+pub fn node_supports_xray(protocol: &str) -> bool {
+    matches!(protocol, "vless" | "vmess")
+}
+
+pub fn resolve_core(preference: CorePreference, protocol: &str, tun_enabled: bool) -> CoreKind {
+    if tun_enabled {
+        return CoreKind::Mihomo;
+    }
+    if preference == CorePreference::Mihomo {
+        return CoreKind::Mihomo;
+    }
+    if node_supports_xray(protocol) {
+        CoreKind::Xray
+    } else {
+        CoreKind::Mihomo
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub name: String,
@@ -87,6 +130,8 @@ pub struct PersistedState {
     pub auto_update: bool,
     #[serde(default)]
     pub last_auto_update: Option<String>,
+    #[serde(default)]
+    pub core_preference: CorePreference,
 }
 
 impl PersistedState {
@@ -125,6 +170,7 @@ impl Default for PersistedState {
             update_interval_v3_migrated: true,
             auto_update: true,
             last_auto_update: None,
+            core_preference: CorePreference::Auto,
         }
     }
 }
@@ -144,6 +190,8 @@ pub struct PublicState {
     pub proxy_port: u16,
     pub update_interval_min: u64,
     pub auto_update: bool,
+    pub core_preference: CorePreference,
+    pub active_core: Option<CoreKind>,
     pub update: Option<crate::update::UpdateInfo>,
     pub running: bool,
     pub last_error: Option<String>,
@@ -155,6 +203,7 @@ impl PublicState {
         running: bool,
         last_error: Option<String>,
         update: Option<crate::update::UpdateInfo>,
+        active_core: Option<CoreKind>,
     ) -> Self {
         let system_proxy_enabled = persisted.proxy_enabled;
         let system_proxy_address =
@@ -173,6 +222,8 @@ impl PublicState {
             proxy_port: persisted.proxy_port,
             update_interval_min: persisted.update_interval_min,
             auto_update: persisted.auto_update,
+            core_preference: persisted.core_preference,
+            active_core,
             update,
             running,
             last_error,
@@ -270,8 +321,95 @@ pub fn is_mainland_china_node_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Node, PersistedState, Subscription, default_node_name, is_mainland_china_node_name,
+        CoreKind, CorePreference, Node, PersistedState, Subscription, default_node_name,
+        is_mainland_china_node_name, resolve_core,
     };
+
+    #[test]
+    fn legacy_config_defaults_core_preference_to_auto() {
+        let state: PersistedState = serde_json::from_str(r#"{"auto_select":true}"#).unwrap();
+        assert_eq!(state.core_preference, CorePreference::Auto);
+        let text = serde_json::to_string(&state).unwrap();
+        assert!(text.contains("\"core_preference\":\"auto\""));
+    }
+
+    #[test]
+    fn core_preference_round_trips_lowercase() {
+        for (text, expected) in [
+            ("\"auto\"", CorePreference::Auto),
+            ("\"xray\"", CorePreference::Xray),
+            ("\"mihomo\"", CorePreference::Mihomo),
+        ] {
+            let parsed: CorePreference = serde_json::from_str(text).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(serde_json::to_string(&expected).unwrap(), text);
+        }
+        assert_eq!(
+            serde_json::to_string(&CoreKind::Mihomo).unwrap(),
+            "\"mihomo\""
+        );
+    }
+
+    #[test]
+    fn auto_core_follows_node_protocol() {
+        assert_eq!(
+            resolve_core(CorePreference::Auto, "vless", false),
+            CoreKind::Xray
+        );
+        assert_eq!(
+            resolve_core(CorePreference::Auto, "vmess", false),
+            CoreKind::Xray
+        );
+        assert_eq!(
+            resolve_core(CorePreference::Auto, "hysteria2", false),
+            CoreKind::Mihomo
+        );
+        assert_eq!(
+            resolve_core(CorePreference::Auto, "anytls", false),
+            CoreKind::Mihomo
+        );
+    }
+
+    #[test]
+    fn fixed_mihomo_covers_all_protocols() {
+        for protocol in ["vless", "vmess", "hysteria2", "anytls"] {
+            assert_eq!(
+                resolve_core(CorePreference::Mihomo, protocol, false),
+                CoreKind::Mihomo
+            );
+        }
+    }
+
+    #[test]
+    fn xray_preference_falls_back_only_for_unsupported_protocols() {
+        assert_eq!(
+            resolve_core(CorePreference::Xray, "vless", false),
+            CoreKind::Xray
+        );
+        assert_eq!(
+            resolve_core(CorePreference::Xray, "vmess", false),
+            CoreKind::Xray
+        );
+        assert_eq!(
+            resolve_core(CorePreference::Xray, "hysteria2", false),
+            CoreKind::Mihomo
+        );
+        assert_eq!(
+            resolve_core(CorePreference::Xray, "anytls", false),
+            CoreKind::Mihomo
+        );
+    }
+
+    #[test]
+    fn tun_mode_always_uses_mihomo() {
+        for preference in [
+            CorePreference::Auto,
+            CorePreference::Xray,
+            CorePreference::Mihomo,
+        ] {
+            assert_eq!(resolve_core(preference, "vless", true), CoreKind::Mihomo);
+        }
+    }
 
     #[test]
     fn legacy_five_minute_default_migrates_once_without_touching_other_settings() {

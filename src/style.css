@@ -365,6 +365,30 @@ p {
   white-space: nowrap;
 }
 
+.current-core {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding-left: 17px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.current-core-value {
+  padding: 2px 9px;
+  border-radius: 999px;
+  color: var(--ink);
+  background: var(--surface-warm);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.current-core-value.is-active {
+  color: var(--green);
+  background: var(--green-soft);
+}
+
 .button,
 .icon-button,
 .text-button {
@@ -1544,6 +1568,10 @@ p {
 
 .interval-select {
   width: 118px;
+}
+
+.core-select {
+  width: 112px;
 }
 
 .port-input:hover:not(:disabled),

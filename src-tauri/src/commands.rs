@@ -1,10 +1,10 @@
 use crate::{
-    models::{Node, PublicState},
+    models::{CorePreference, Node, PublicState},
     subscription::{fetch_many, fetch_nodes},
     system_proxy,
     xray::RuntimeState,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use std::{
     collections::VecDeque,
     sync::{Arc, OnceLock},
@@ -429,6 +429,47 @@ pub async fn set_auto_select(
     } else {
         Ok(shared.lock().await.public())
     }
+}
+
+#[tauri::command]
+pub async fn set_core_preference(
+    preference: CorePreference,
+    shared: tauri::State<'_, Shared>,
+) -> Result<PublicState, String> {
+    let result = async {
+        let mut state = shared.lock().await;
+        let previous = state.persisted.core_preference;
+        if previous == preference {
+            return Ok(());
+        }
+        let switching_active_core = state.current_node().ok().is_some_and(|node| {
+            crate::models::resolve_core(previous, &node.protocol, state.persisted.tun_enabled)
+                != crate::models::resolve_core(
+                    preference,
+                    &node.protocol,
+                    state.persisted.tun_enabled,
+                )
+        });
+        state.persisted.core_preference = preference;
+        if switching_active_core && (state.running || state.persisted.proxy_enabled) {
+            if let Err(error) = state.restart() {
+                state.persisted.core_preference = previous;
+                let _ = state.restart();
+                return Err(error.context("切换代理核心失败，已恢复原核心"));
+            }
+        }
+        crate::logging::info(&format!(
+            "代理核心偏好已切换：{previous:?} -> {preference:?}{}",
+            if switching_active_core {
+                "，已按新核心重启"
+            } else {
+                "，当前实际核心不变，无需重启"
+            }
+        ));
+        Ok(())
+    }
+    .await;
+    finish(&shared, result).await
 }
 
 #[tauri::command]

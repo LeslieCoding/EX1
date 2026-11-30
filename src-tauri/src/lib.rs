@@ -123,6 +123,7 @@ pub fn run() {
             commands::update_all_subscriptions,
             commands::select_node,
             commands::set_auto_select,
+            commands::set_core_preference,
             commands::set_proxy_enabled,
             commands::set_auto_start,
             commands::set_silent_start,

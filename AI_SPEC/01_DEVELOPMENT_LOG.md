@@ -1,5 +1,14 @@
 # EX1 开发与验收记录
 
+## v0.4.5 可选代理核心（自动 / Xray / Mihomo）
+- Windows 新增「代理核心」三档设置：自动、固定 Xray、固定 Mihomo，与安卓版的自动/手动选择核心一致。自动模式按当前节点协议匹配：VLESS/VMess 使用 Xray，Hysteria2/AnyTLS 使用 Mihomo；固定 Xray 遇到 Xray 不支持的协议自动回退 Mihomo；固定 Mihomo 时所有协议都走 Mihomo；TUN 全局模式固定使用 Mihomo。
+- 「当前连接」新增实际核心状态（如 `Xray（自动）`、`Mihomo（自动）`、`Mihomo（固定）`、`Mihomo（TUN）`），顶栏运行状态同步显示核心名；只有解析后的实际核心发生变化时才重启核心，仅切换偏好不会打断连接。
+- 后端新增 `CorePreference` / `CoreKind` / `resolve_core`、`active_core` 状态与 `set_core_preference` 命令；旧配置缺少 `core_preference` 时按 `auto` 处理，无需迁移。切换失败会恢复原偏好并重启原核心。
+- `cargo fmt --check`、`cargo test` 35/35（另 1 项真实核心冒烟标记 ignored）、`pnpm run web:build`、`pnpm tauri build` 全部通过。
+- 真实核心冒烟（独立端口 10818/10819，使用本机真实订阅）：Xray + VLESS 返回 204；Mihomo + Hysteria2 返回 204；Mihomo 固定 + VMess 返回 204。
+- 正式 0.4.5 覆盖安装成功，ProductVersion/FileVersion 均为 0.4.5。通过 WebView2 调试端口驱动应用自身界面完成 7 步实测：固定 Mihomo（VMess）→ `mihomo.exe`、204；固定 Xray（VMess）→ `xray.exe`、204；Xray 偏好 + Hysteria2 → `mihomo.exe`、`Mihomo（自动）`、204；Hysteria2 固定 Mihomo → 同一 PID 不重启、204；自动 + Hysteria2 → 同一 PID、`Mihomo（自动）`；自动 + VMess → `xray.exe`、`Xray（自动）`、204；恢复自动选择后 → 204。日志同步输出「核心=xray，核心偏好=自动」。
+- 安装版截图=`D:\Leslie\Desktop\EX1_v0.4.5_installed.png`；安装包=`D:\Leslie\Desktop\EX1_v0.4.5_x64-setup.exe`，49,885,263 字节，SHA256 `b59eac63a8c8cc9f8b80d6490e847d1512db74ad512e52111db0de0ebb62bed6`。
+
 ## v0.4.4 节点工作区重新设计
 - 桌面双栏按较高内容同高，右侧节点卡与左侧订阅卡底部对齐；节点区域改为完整工作区，包含独立内嵌面板、固定表头、滚动列表及底部状态与延迟图例，消除右下方无边界空白。
 - 节点选中态与自动选择提示统一为翡翠绿，订阅选中边框同步修正；延迟恢复为 ≤180ms 绿色、181–400ms 橙色、>400ms/超时红色。

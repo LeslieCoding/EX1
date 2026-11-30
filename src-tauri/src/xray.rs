@@ -1,5 +1,5 @@
 use crate::{
-    models::{Node, PersistedState, PublicState},
+    models::{CoreKind, CorePreference, Node, PersistedState, PublicState, resolve_core},
     system_proxy, tun,
 };
 use anyhow::{Context, Result, anyhow};
@@ -171,6 +171,7 @@ pub struct RuntimeState {
     pub running: bool,
     pub last_error: Option<String>,
     pub update: Option<crate::update::UpdateInfo>,
+    active_core: Option<CoreKind>,
     child: Option<Child>,
 }
 
@@ -204,6 +205,7 @@ impl RuntimeState {
             running: false,
             last_error: None,
             update: None,
+            active_core: None,
             child: None,
         };
         if migrated {
@@ -230,6 +232,7 @@ impl RuntimeState {
             self.running,
             self.last_error.clone(),
             self.update.clone(),
+            self.active_core,
         )
     }
 
@@ -270,9 +273,22 @@ impl RuntimeState {
             ));
         }
         let node = self.current_node()?;
+        let core = resolve_core(
+            self.persisted.core_preference,
+            &node.protocol,
+            self.persisted.tun_enabled,
+        );
+        let preference = match self.persisted.core_preference {
+            CorePreference::Auto => "自动",
+            CorePreference::Xray => "固定 Xray",
+            CorePreference::Mihomo => "固定 Mihomo",
+        };
         crate::logging::info(&format!(
-            "启动代理核心：节点={}，协议={}，TUN={}，端口={port}",
-            node.name, node.protocol, self.persisted.tun_enabled
+            "启动代理核心：节点={}，协议={}，核心={}，核心偏好={preference}，TUN={}，端口={port}",
+            node.name,
+            node.protocol,
+            core.as_str(),
+            self.persisted.tun_enabled
         ));
         if self.persisted.tun_enabled {
             ensure_geo_assets()?;
@@ -284,10 +300,11 @@ impl RuntimeState {
             system_proxy::suspend(port)?;
             tun::start(port)?;
             self.running = true;
+            self.active_core = Some(CoreKind::Mihomo);
             return Ok(());
         }
-        let uses_mihomo = matches!(node.protocol.as_str(), "hysteria2" | "anytls");
-        let core_log_name = if uses_mihomo { "mihomo" } else { "xray" };
+        let uses_mihomo = core == CoreKind::Mihomo;
+        let core_log_name = core.as_str();
         let mut command = if uses_mihomo {
             ensure_geo_assets()?;
             let config_path = config_file().with_file_name("mihomo.yaml");
@@ -335,6 +352,7 @@ impl RuntimeState {
         }
         self.child = Some(child);
         self.running = true;
+        self.active_core = Some(core);
         Ok(())
     }
 
@@ -346,6 +364,7 @@ impl RuntimeState {
         tun::stop(self.persisted.proxy_port);
         let result = cleanup_cores(false).map(|_| ());
         self.running = false;
+        self.active_core = None;
         result
     }
 }
@@ -656,9 +675,16 @@ pub fn start_probe_group(nodes: &[Node]) -> Result<Probe> {
 
 #[cfg(test)]
 mod tests {
-    use super::{mihomo_config, normalize_windows_path, should_cleanup_process, xray_config};
+    use super::{
+        config_file, mihomo_config, normalize_windows_path, should_cleanup_process,
+        wait_for_listener, xray_config,
+    };
     use crate::models::Node;
-    use std::path::Path;
+    use std::{
+        fs,
+        path::Path,
+        process::{Child, Command},
+    };
 
     fn test_node() -> Node {
         Node {
@@ -724,5 +750,131 @@ mod tests {
         assert!(rules.iter().any(|rule| rule == "GEOSITE,cn,DIRECT"));
         assert!(rules.iter().any(|rule| rule == "GEOIP,CN,DIRECT"));
         assert_eq!(rules.last().unwrap(), "MATCH,EX1");
+    }
+
+    #[test]
+    #[ignore = "需要本机真实订阅和 sidecar 核心，手动运行"]
+    fn real_cores_serve_real_nodes() {
+        use crate::models::PersistedState;
+        use std::os::windows::process::CommandExt;
+
+        let text = fs::read_to_string(config_file()).expect("读取本机 EX1 配置失败");
+        let state: PersistedState = serde_json::from_str(&text).expect("解析本机 EX1 配置失败");
+        let nodes = state
+            .subscriptions
+            .iter()
+            .flat_map(|subscription| subscription.nodes.clone())
+            .filter(|node| !crate::models::is_subscription_info_node_name(&node.name))
+            .collect::<Vec<_>>();
+        let xray_node = nodes
+            .iter()
+            .find(|node| crate::models::node_supports_xray(&node.protocol))
+            .cloned()
+            .expect("没有 Xray 可用节点");
+        let mihomo_node = nodes
+            .iter()
+            .find(|node| !crate::models::node_supports_xray(&node.protocol))
+            .cloned()
+            .expect("没有 Mihomo 专属节点");
+
+        let sidecar = ["sidecar", "src-tauri/sidecar"]
+            .iter()
+            .map(Path::new)
+            .find(|path| path.join("xray.exe").exists())
+            .expect("找不到 sidecar 目录");
+        let xray_binary = sidecar.join("xray.exe");
+        let mihomo_binary = sidecar.join("mihomo.exe");
+
+        let directory =
+            std::env::temp_dir().join(format!("ex1-core-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        for name in ["geoip.dat", "geosite.dat"] {
+            fs::copy(sidecar.join(name), directory.join(name)).unwrap();
+        }
+
+        let check = |label: &str, port: u16| {
+            let output = Command::new("curl.exe")
+                .args([
+                    "-s",
+                    "--max-time",
+                    "25",
+                    "--socks5-hostname",
+                    &format!("127.0.0.1:{port}"),
+                    "-o",
+                    "NUL",
+                    "-w",
+                    "%{http_code}",
+                    "https://www.gstatic.com/generate_204",
+                ])
+                .creation_flags(0x08000000)
+                .output()
+                .expect("运行 curl 失败");
+            let code = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            println!("{label} -> HTTP {code}");
+            assert_eq!(code, "204", "{label} 未返回 204");
+        };
+
+        let spawn = |binary: &Path, config: &Path, port: u16| -> Child {
+            let (stdout, stderr) = crate::logging::child_output("verify");
+            let mut command = Command::new(binary);
+            if binary == xray_binary {
+                command
+                    .env("XRAY_LOCATION_ASSET", sidecar)
+                    .arg("run")
+                    .arg("-c")
+                    .arg(config);
+            } else {
+                command.arg("-d").arg(&directory).arg("-f").arg(config);
+            }
+            let mut child = command
+                .stdout(stdout)
+                .stderr(stderr)
+                .creation_flags(0x08000000)
+                .spawn()
+                .expect("启动核心失败");
+            wait_for_listener(&mut child, port).expect("核心未监听");
+            child
+        };
+
+        let xray_config_path = directory.join("xray.json");
+        fs::write(
+            &xray_config_path,
+            serde_json::to_string_pretty(&xray_config(&xray_node, 10818)).unwrap(),
+        )
+        .unwrap();
+        let mut xray = spawn(&xray_binary, &xray_config_path, 10818);
+        println!("Xray 节点：{}（{}）", xray_node.name, xray_node.protocol);
+        check("Xray + VLESS/VMess", 10818);
+        let _ = xray.kill();
+        let _ = xray.wait();
+
+        let mihomo_config_path = directory.join("mihomo.yaml");
+        fs::write(
+            &mihomo_config_path,
+            serde_yaml_ng::to_string(&mihomo_config(&mihomo_node, 10819)).unwrap(),
+        )
+        .unwrap();
+        let mut mihomo = spawn(&mihomo_binary, &mihomo_config_path, 10819);
+        println!(
+            "Mihomo 节点：{}（{}）",
+            mihomo_node.name, mihomo_node.protocol
+        );
+        check("Mihomo + Hysteria2/AnyTLS", 10819);
+        let _ = mihomo.kill();
+        let _ = mihomo.wait();
+
+        let mihomo_vless_path = directory.join("mihomo-vless.yaml");
+        fs::write(
+            &mihomo_vless_path,
+            serde_yaml_ng::to_string(&mihomo_config(&xray_node, 10819)).unwrap(),
+        )
+        .unwrap();
+        let mut mihomo_vless = spawn(&mihomo_binary, &mihomo_vless_path, 10819);
+        check("Mihomo 固定 + VLESS/VMess", 10819);
+        let _ = mihomo_vless.kill();
+        let _ = mihomo_vless.wait();
+
+        let _ = fs::remove_dir_all(&directory);
     }
 }

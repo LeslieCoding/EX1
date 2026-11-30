@@ -1,6 +1,6 @@
 # EX1
 
-EX1 是 Windows x64 和 Linux x64 原生代理客户端，使用 Tauri + Rust + 原生 HTML/CSS/TypeScript。支持订阅管理、VLESS / VMess / Hysteria2 / AnyTLS 节点选择、自动优选、后台刷新和系统代理。Windows 使用 Xray 与 mihomo，Linux 使用 mihomo 混合端口。
+EX1 是 Windows x64 和 Linux x64 原生代理客户端，使用 Tauri + Rust + 原生 HTML/CSS/TypeScript。支持订阅管理、VLESS / VMess / Hysteria2 / AnyTLS 节点选择、自动优选、后台刷新和系统代理。Windows 使用 Xray 与 mihomo，可在界面选择「自动 / Xray / Mihomo」核心：自动按当前节点协议匹配（Hysteria2 / AnyTLS 使用 Mihomo），固定 Xray 遇到不支持的协议会自动回退 Mihomo；Linux 使用 mihomo 混合端口。
 
 ## 构建
 

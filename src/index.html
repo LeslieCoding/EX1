@@ -76,6 +76,10 @@
                   <svg class="icon"><use href="#i-link"></use></svg>
                   <span id="current-subscription-name">—</span>
                 </div>
+                <div class="current-core">
+                  <span class="current-core-label">代理核心</span>
+                  <strong id="core-status" class="current-core-value">—</strong>
+                </div>
               </div>
 
               <button id="proxy-toggle" class="button primary proxy-toggle" type="button" disabled>
@@ -104,6 +108,17 @@
               <div class="card-divider"></div>
 
               <div class="system-options">
+                <div class="auto-select-row">
+                  <div class="auto-select-copy">
+                    <label for="core-select"><svg class="icon"><use href="#i-nodes"></use></svg>代理核心</label>
+                    <p>自动按节点协议匹配；Hysteria2 / AnyTLS 自动使用 Mihomo</p>
+                  </div>
+                  <select id="core-select" class="interval-select core-select" disabled>
+                    <option value="auto" selected>自动</option>
+                    <option value="xray">Xray</option>
+                    <option value="mihomo">Mihomo</option>
+                  </select>
+                </div>
                 <div class="auto-select-row">
                   <div class="auto-select-copy">
                     <label for="auto-start-toggle"><svg class="icon"><use href="#i-power"></use></svg>开机自启动</label>
