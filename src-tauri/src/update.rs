@@ -45,12 +45,14 @@ fn feed_url() -> String {
         .unwrap_or_else(|| DEFAULT_FEED.to_owned())
 }
 
-fn http_client(seconds: u64) -> Result<reqwest::Client> {
+fn http_client(seconds: u64, use_proxy: bool) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("EX1-updater/{CURRENT_VERSION}"))
         .timeout(Duration::from_secs(seconds));
-    if let Some(proxy) = crate::system_proxy::current_proxy_url() {
-        builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+    if use_proxy {
+        if let Some(proxy) = crate::system_proxy::current_proxy_url() {
+            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+        }
     }
     builder.build().context("创建更新请求失败")
 }
@@ -70,17 +72,32 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 async fn fetch_release() -> Result<Release> {
-    let client = http_client(30)?;
-    let response = client
-        .get(feed_url())
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .context("检查更新失败")?;
-    if !response.status().is_success() {
-        bail!("更新服务器返回 {}", response.status().as_u16());
+    let mut last_error: Option<anyhow::Error> = None;
+    for use_proxy in [false, true] {
+        let client = http_client(20, use_proxy)?;
+        let chain = if use_proxy { "系统代理" } else { "直连" };
+        match client
+            .get(feed_url())
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {
+                crate::logging::info(&format!("更新检查链路：{chain}"));
+                return response.json::<Release>().await.context("解析更新信息失败");
+            }
+            Ok(response) => {
+                last_error = Some(anyhow::anyhow!(
+                    "{chain}更新服务器返回 {}",
+                    response.status().as_u16()
+                ));
+            }
+            Err(error) => {
+                last_error = Some(anyhow::Error::new(error).context(format!("{chain}检查更新失败")));
+            }
+        }
     }
-    response.json::<Release>().await.context("解析更新信息失败")
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("检查更新失败")))
 }
 
 pub async fn check() -> Result<UpdateInfo> {
@@ -113,7 +130,7 @@ pub async fn download(url: &str) -> Result<PathBuf> {
     if url.is_empty() {
         bail!("更新包地址为空");
     }
-    let client = http_client(600)?;
+    let client = http_client(600, true)?;
     let bytes = client
         .get(url)
         .send()
