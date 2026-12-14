@@ -171,6 +171,7 @@ pub struct RuntimeState {
     pub running: bool,
     pub last_error: Option<String>,
     pub update: Option<crate::update::UpdateInfo>,
+    pub refreshing: bool,
     active_core: Option<CoreKind>,
     child: Option<Child>,
 }
@@ -205,6 +206,7 @@ impl RuntimeState {
             running: false,
             last_error: None,
             update: None,
+            refreshing: false,
             active_core: None,
             child: None,
         };
@@ -227,13 +229,15 @@ impl RuntimeState {
     }
 
     pub fn public(&self) -> PublicState {
-        PublicState::from_parts(
+        let mut public = PublicState::from_parts(
             self.persisted.clone(),
             self.running,
             self.last_error.clone(),
             self.update.clone(),
             self.active_core,
-        )
+        );
+        public.refreshing = self.refreshing;
+        public
     }
 
     pub fn current_node(&self) -> Result<Node> {

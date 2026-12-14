@@ -45,6 +45,7 @@ interface AppState {
   active_core: CoreKind | null
   update: UpdateInfo | null
   running: boolean
+  refreshing: boolean
   last_error: string | null
 }
 
@@ -115,6 +116,7 @@ let initialLoading = true
 let stateLoading = false
 let stateRequestId = 0
 let busy: string | null = null
+let pendingAutoSelect: boolean | null = null
 let localError: string | null = null
 let localErrorTitle = '操作未完成'
 let dismissedBackendError: string | null = null
@@ -380,8 +382,8 @@ function renderConnection(): void {
   elements.coreSelect.value = state?.core_preference ?? 'auto'
   elements.coreSelect.disabled = !canInteract()
 
-  elements.autoSelectToggle.checked = state?.auto_select ?? false
-  elements.autoSelectToggle.disabled = !canInteract()
+  elements.autoSelectToggle.checked = pendingAutoSelect ?? state?.auto_select ?? false
+  elements.autoSelectToggle.disabled = !canInteract() || pendingAutoSelect !== null
   elements.autoStartToggle.checked = state?.auto_start ?? false
   elements.autoStartToggle.disabled = !canInteract()
   elements.silentStartToggle.checked = state?.silent_start ?? false
@@ -595,14 +597,17 @@ function renderActions(): void {
   elements.updateAll.disabled = !canInteract() || (state?.subscriptions.length ?? 0) === 0
   elements.updateAll.classList.toggle('is-loading', busy === 'update-all')
   elements.updateAllLabel.textContent = busy === 'update-all' ? '正在更新全部…' : '更新全部订阅'
-  elements.refreshBest.disabled = !canInteract() || busy === 'refresh-best' || busy === 'auto-select' || currentNodes().length === 0
-  elements.refreshBest.classList.toggle('is-loading', busy === 'refresh-best')
-  elements.refreshBestLabel.textContent = busy === 'refresh-best' ? '后台测速…' : '立即选优'
+  const refreshing = busy === 'refresh-best' || state?.refreshing === true
+  elements.refreshBest.disabled = !canInteract() || refreshing || busy === 'auto-select' || currentNodes().length === 0
+  elements.refreshBest.classList.toggle('is-loading', refreshing)
+  elements.refreshBestLabel.textContent = refreshing ? '后台测速…' : '立即选优'
   elements.refreshBest.title = !subscription
     ? '请先选择订阅'
-    : state?.auto_select
-      ? '后台并行测速，不影响当前连接'
-      : '重新测速并切换到延迟最低的节点'
+    : refreshing
+      ? '正在测速并选择最佳节点'
+      : state?.auto_select
+        ? '后台并行测速，不影响当前连接'
+        : '重新测速并切换到延迟最低的节点'
 }
 
 function renderDialogState(): void {
@@ -676,7 +681,13 @@ elements.proxyToggle.addEventListener('click', () => {
 
 elements.autoSelectToggle.addEventListener('change', () => {
   const enabled = elements.autoSelectToggle.checked
+  pendingAutoSelect = enabled
+  render()
   void runCommand('auto-select', 'set_auto_select', { enabled }, enabled ? '自动选择已开启' : '自动选择已关闭，可手动选择节点')
+    .finally(() => {
+      pendingAutoSelect = null
+      render()
+    })
 })
 
 elements.autoStartToggle.addEventListener('change', () => {

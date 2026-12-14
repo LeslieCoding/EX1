@@ -29,6 +29,15 @@ async fn finish_with(
     result: Result<()>,
     update_banner: bool,
 ) -> Result<PublicState, String> {
+    finish_with_refreshing(shared, result, update_banner, false).await
+}
+
+async fn finish_with_refreshing(
+    shared: &Shared,
+    result: Result<()>,
+    update_banner: bool,
+    clear_refreshing: bool,
+) -> Result<PublicState, String> {
     if let Err(error) = &result {
         crate::logging::error(&format!("操作失败：{error:#}"));
     }
@@ -38,6 +47,9 @@ async fn finish_with(
             .as_ref()
             .err()
             .map(|error| crate::logging::redact_urls(&format!("{error:#}")));
+    }
+    if clear_refreshing {
+        state.refreshing = false;
     }
     if let Err(error) = state.save() {
         crate::logging::error(&format!("保存配置失败：{error:#}"));
@@ -50,6 +62,10 @@ async fn finish_with(
 
 async fn finish(shared: &Shared, result: Result<()>) -> Result<PublicState, String> {
     finish_with(shared, result, true).await
+}
+
+async fn finish_refresh(shared: &Shared, result: Result<()>) -> Result<PublicState, String> {
+    finish_with_refreshing(shared, result, true, true).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,11 +89,11 @@ fn should_refresh_after_update(
 }
 
 fn should_apply_best_node(
-    auto_select_at_start: bool,
+    manual_refresh: bool,
     auto_select_now: bool,
     same_subscription: bool,
 ) -> bool {
-    same_subscription && (!auto_select_at_start || auto_select_now)
+    same_subscription && (manual_refresh || auto_select_now)
 }
 
 fn node_changed_after_refresh(previous: &Option<Node>, current: Option<Node>) -> bool {
@@ -377,7 +393,7 @@ async fn update_all_subscriptions_impl_with_policy(
         refresh_policy,
         recovery_required,
     ) {
-        return refresh_best_node_impl_with_restart(&shared, restart_after_refresh).await;
+        return refresh_best_node_impl_with_restart(&shared, restart_after_refresh, false).await;
     }
     if quiet && auto_select && !recovery_required {
         crate::logging::info("后台订阅刷新未触发全量选优：当前节点仍有效且连接配置未变化");
@@ -427,16 +443,32 @@ pub async fn set_auto_select(
     enabled: bool,
     shared: tauri::State<'_, Shared>,
 ) -> Result<PublicState, String> {
-    {
+    if !enabled {
+        let result = async {
+            let mut state = shared.lock().await;
+            state.persisted.auto_select = false;
+            Ok(())
+        }
+        .await;
+        return finish(&shared, result).await;
+    }
+    let has_subscription = {
         let mut state = shared.lock().await;
-        state.persisted.auto_select = enabled;
-        let _ = state.save();
+        state.persisted.auto_select = true;
+        let has_subscription = state.persisted.current_subscription.is_some();
+        if has_subscription {
+            state.refreshing = true;
+        }
+        has_subscription
+    };
+    let public = finish(&shared, Ok(())).await?;
+    if has_subscription {
+        let shared = shared.inner().clone();
+        tokio::spawn(async move {
+            let _ = refresh_best_node_impl(&shared).await;
+        });
     }
-    if enabled {
-        refresh_best_node_impl(&shared).await
-    } else {
-        Ok(shared.lock().await.public())
-    }
+    Ok(public)
 }
 
 #[tauri::command]
@@ -754,17 +786,26 @@ fn clamp_update_interval(minutes: u64) -> u64 {
 
 #[tauri::command]
 async fn refresh_best_node_impl(shared: &Shared) -> Result<PublicState, String> {
-    refresh_best_node_impl_with_restart(shared, false).await
+    refresh_best_node_impl_with_restart(shared, false, false).await
 }
 
 async fn refresh_best_node_impl_with_restart(
     shared: &Shared,
     restart_after_refresh: bool,
+    manual_refresh: bool,
 ) -> Result<PublicState, String> {
     let refresh_lock = REFRESH_LOCK
         .get_or_init(|| Arc::new(Mutex::new(())))
         .clone();
     let _refresh_guard = refresh_lock.lock().await;
+    {
+        let mut state = shared.lock().await;
+        if !state.refreshing {
+            state.refreshing = true;
+            let public = state.public();
+            crate::xray::emit_state(&public);
+        }
+    }
     let (subscription_id, subscription_name, candidates, auto_select_at_start) = {
         let state = shared.lock().await;
         let Some(subscription) = state
@@ -773,7 +814,7 @@ async fn refresh_best_node_impl_with_restart(
             .iter()
             .find(|item| Some(&item.id) == state.persisted.current_subscription.as_ref())
         else {
-            return finish(&shared, Err(anyhow!("请先添加并选择订阅"))).await;
+            return finish_refresh(&shared, Err(anyhow!("请先添加并选择订阅"))).await;
         };
         (
             subscription.id.clone(),
@@ -788,12 +829,12 @@ async fn refresh_best_node_impl_with_restart(
         )
     };
     if candidates.is_empty() {
-        let message = if auto_select_at_start {
-            "当前订阅没有可自动选择的境外节点，可关闭自动选择手动连接"
-        } else {
+        let message = if manual_refresh && !auto_select_at_start {
             "当前订阅没有可测速的境外节点，请手动选择节点"
+        } else {
+            "当前订阅没有可自动选择的境外节点，可关闭自动选择手动连接"
         };
-        return finish(&shared, Err(anyhow!(message))).await;
+        return finish_refresh(&shared, Err(anyhow!(message))).await;
     }
 
     let candidate_count = candidates.len();
@@ -802,14 +843,14 @@ async fn refresh_best_node_impl_with_restart(
     ));
     let probe = match crate::xray::start_probe_group(&candidates) {
         Ok(probe) => probe,
-        Err(error) => return finish(&shared, Err(error)).await,
+        Err(error) => return finish_refresh(&shared, Err(error)).await,
     };
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(4500))
         .build()
     {
         Ok(client) => client,
-        Err(error) => return finish(&shared, Err(error.into())).await,
+        Err(error) => return finish_refresh(&shared, Err(error.into())).await,
     };
     let mut pending = VecDeque::from(candidates.into_iter().enumerate().collect::<Vec<_>>());
     let mut tasks = JoinSet::new();
@@ -863,7 +904,7 @@ async fn refresh_best_node_impl_with_restart(
         let same_subscription =
             state.persisted.current_subscription.as_ref() == Some(&subscription_id);
         if !should_apply_best_node(
-            auto_select_at_start,
+            manual_refresh,
             state.persisted.auto_select,
             same_subscription,
         ) {
@@ -890,10 +931,12 @@ async fn refresh_best_node_impl_with_restart(
         if (changed || restart_after_refresh) && (state.running || state.persisted.proxy_enabled) {
             state.restart()?;
         }
-        let mode = if auto_select_at_start {
-            "自动选优完成"
-        } else {
+        let mode = if manual_refresh && !auto_select_at_start {
             "立即选优完成（自动选择保持关闭）"
+        } else if manual_refresh {
+            "立即选优完成"
+        } else {
+            "自动选优完成"
         };
         crate::logging::info(&format!(
             "{mode}：订阅={subscription_name}，最佳节点={best_name}，延迟={best_delay}ms，测速成功={measured_count}/{candidate_count}"
@@ -901,12 +944,12 @@ async fn refresh_best_node_impl_with_restart(
         Ok(())
     }
     .await;
-    finish(&shared, result).await
+    finish_refresh(&shared, result).await
 }
 
 #[tauri::command]
 pub async fn refresh_best_node(shared: tauri::State<'_, Shared>) -> Result<PublicState, String> {
-    refresh_best_node_impl(&shared).await
+    refresh_best_node_impl_with_restart(&shared, false, true).await
 }
 
 async fn measure_node(
@@ -1223,16 +1266,16 @@ mod tests {
 
     #[test]
     fn manual_one_shot_selection_applies_when_auto_select_is_off() {
-        assert!(should_apply_best_node(false, false, true));
-        assert!(should_apply_best_node(false, true, true));
-        assert!(!should_apply_best_node(false, false, false));
+        assert!(should_apply_best_node(true, false, true));
+        assert!(should_apply_best_node(true, true, true));
+        assert!(!should_apply_best_node(true, false, false));
     }
 
     #[test]
     fn stale_auto_selection_is_ignored_after_auto_select_is_turned_off() {
-        assert!(!should_apply_best_node(true, false, true));
-        assert!(should_apply_best_node(true, true, true));
-        assert!(!should_apply_best_node(true, true, false));
+        assert!(!should_apply_best_node(false, false, true));
+        assert!(should_apply_best_node(false, true, true));
+        assert!(!should_apply_best_node(false, true, false));
     }
 
     #[test]

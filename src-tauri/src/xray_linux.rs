@@ -89,6 +89,7 @@ pub struct RuntimeState {
     pub running: bool,
     pub last_error: Option<String>,
     pub update: Option<crate::update::UpdateInfo>,
+    pub refreshing: bool,
     child: Option<Child>,
 }
 
@@ -121,6 +122,7 @@ impl RuntimeState {
             running: false,
             last_error: None,
             update: None,
+            refreshing: false,
             child: None,
         }
     }

@@ -194,6 +194,7 @@ pub struct PublicState {
     pub active_core: Option<CoreKind>,
     pub update: Option<crate::update::UpdateInfo>,
     pub running: bool,
+    pub refreshing: bool,
     pub last_error: Option<String>,
 }
 
@@ -226,6 +227,7 @@ impl PublicState {
             active_core,
             update,
             running,
+            refreshing: false,
             last_error,
         }
     }

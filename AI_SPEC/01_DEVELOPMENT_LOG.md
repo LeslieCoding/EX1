@@ -1,5 +1,13 @@
 # EX1 开发与验收记录
 
+## v0.4.9 自动选择开关非阻塞优化
+
+- 用户反馈打开自动选择时界面卡顿一下。原实现 `set_auto_select(true)` 在命令内同步等待全量测速和必要的核心重启完成，前端 `busy=auto-select` 期间整页控件被禁用。
+- 现在开启自动选择时立即保存 `auto_select=true` 并返回状态，前端开关即时切换到开启状态；完整测速和最佳节点切换由后台任务执行，通过 `PublicState.refreshing` 状态驱动「立即选优」按钮显示「后台测速…」并禁用重复触发，其余控件保持可操作。关闭自动选择立即生效；若后台自动选优在关闭后才完成，按触发类型（自动触发）忽略过期结果，手动「立即选优」仍正常应用。
+- 区分 `refresh_best_node` 手动触发与后台自动触发：`should_apply_best_node(manual, auto_select_now, same_subscription)` 仅允许手动触发或自动选择仍开启时应用结果；刷新过程统一维护 `refreshing` 并在所有结束路径清理，出错时仍通过状态横幅反馈。
+- 版本升至 0.4.9。`cargo test` 37/37（另 1 项真实核心冒烟 ignored）、`pnpm web:build`、`pnpm tauri build` 通过；NSIS `/S /D=D:\SoftWare\EX1\Package` 静默安装成功，安装版 `ProductVersion/FileVersion` 均为 0.4.9。
+- WebView2 CDP 真机实测：关闭自动选择后点击打开，开关在同一事件内即显示开启、整页未加锁，约 0.26 秒时已显示「后台测速…」且刷新按钮禁用，后台自动选优约 5 秒完成并选择最低延迟节点，之后按钮恢复「立即选优」；后台测速期间关闭自动选择立即生效，过期结果被忽略（日志「忽略已过期订阅的选优结果」）且当前节点未变。关闭自动选择同样即时回显。
+- 安装包=`src-tauri/target/release/bundle/nsis/EX1_0.4.9_x64-setup.exe`，49,888,898 字节，SHA256 `e297422f1348e624ce1940f96b8d314fd0fe3bcefa0d2a6fe63fb93835541f9d`；桌面副本=`D:\Leslie\Desktop\EX1_v0.4.9_x64-setup.exe`。
 ## v0.4.8 立即选优与自动选择解耦
 
 - 用户要求 Windows 端同步 Android v0.3.14 的交互：关闭自动选择后「立即选优」不应变灰，二者是独立操作。
