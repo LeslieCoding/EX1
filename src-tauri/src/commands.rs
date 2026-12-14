@@ -72,6 +72,14 @@ fn should_refresh_after_update(
         }
 }
 
+fn should_apply_best_node(
+    auto_select_at_start: bool,
+    auto_select_now: bool,
+    same_subscription: bool,
+) -> bool {
+    same_subscription && (!auto_select_at_start || auto_select_now)
+}
+
 fn node_changed_after_refresh(previous: &Option<Node>, current: Option<Node>) -> bool {
     match (previous, current) {
         (Some(previous), Some(current)) => !previous.has_same_connection(&current),
@@ -757,7 +765,7 @@ async fn refresh_best_node_impl_with_restart(
         .get_or_init(|| Arc::new(Mutex::new(())))
         .clone();
     let _refresh_guard = refresh_lock.lock().await;
-    let (subscription_id, subscription_name, candidates) = {
+    let (subscription_id, subscription_name, candidates, auto_select_at_start) = {
         let state = shared.lock().await;
         let Some(subscription) = state
             .persisted
@@ -767,9 +775,6 @@ async fn refresh_best_node_impl_with_restart(
         else {
             return finish(&shared, Err(anyhow!("请先添加并选择订阅"))).await;
         };
-        if !state.persisted.auto_select {
-            return Ok(state.public());
-        }
         (
             subscription.id.clone(),
             subscription.name.clone(),
@@ -779,16 +784,16 @@ async fn refresh_best_node_impl_with_restart(
                 .filter(|node| crate::models::is_auto_selectable_node(node))
                 .cloned()
                 .collect::<Vec<_>>(),
+            state.persisted.auto_select,
         )
     };
     if candidates.is_empty() {
-        return finish(
-            &shared,
-            Err(anyhow!(
-                "当前订阅没有可自动选择的境外节点，可关闭自动选择手动连接"
-            )),
-        )
-        .await;
+        let message = if auto_select_at_start {
+            "当前订阅没有可自动选择的境外节点，可关闭自动选择手动连接"
+        } else {
+            "当前订阅没有可测速的境外节点，请手动选择节点"
+        };
+        return finish(&shared, Err(anyhow!(message))).await;
     }
 
     let candidate_count = candidates.len();
@@ -855,10 +860,14 @@ async fn refresh_best_node_impl_with_restart(
             ));
         };
         let mut state = shared.lock().await;
-        if !state.persisted.auto_select
-            || state.persisted.current_subscription.as_ref() != Some(&subscription_id)
-        {
-            crate::logging::info("忽略已过期订阅的自动选优结果");
+        let same_subscription =
+            state.persisted.current_subscription.as_ref() == Some(&subscription_id);
+        if !should_apply_best_node(
+            auto_select_at_start,
+            state.persisted.auto_select,
+            same_subscription,
+        ) {
+            crate::logging::info("忽略已过期订阅的选优结果");
             return Ok(());
         }
         let best_still_exists = state
@@ -881,8 +890,13 @@ async fn refresh_best_node_impl_with_restart(
         if (changed || restart_after_refresh) && (state.running || state.persisted.proxy_enabled) {
             state.restart()?;
         }
+        let mode = if auto_select_at_start {
+            "自动选优完成"
+        } else {
+            "立即选优完成（自动选择保持关闭）"
+        };
         crate::logging::info(&format!(
-            "自动选优完成：订阅={subscription_name}，最佳节点={best_name}，延迟={best_delay}ms，测速成功={measured_count}/{candidate_count}"
+            "{mode}：订阅={subscription_name}，最佳节点={best_name}，延迟={best_delay}ms，测速成功={measured_count}/{candidate_count}"
         ));
         Ok(())
     }
@@ -1141,7 +1155,7 @@ pub fn spawn_connectivity_watchdog(shared: Shared) {
 mod tests {
     use super::{
         BACKGROUND_FULL_REFRESH_INTERVAL, RefreshAfterUpdate, clamp_update_interval,
-        full_refresh_due, should_refresh_after_update, validate_proxy_port,
+        full_refresh_due, should_apply_best_node, should_refresh_after_update, validate_proxy_port,
     };
     #[cfg(not(target_os = "windows"))]
     use super::{ConnectivityState, FULL_DELAY_INTERVAL, RECOVERY_COOLDOWN};
@@ -1205,6 +1219,20 @@ mod tests {
             RefreshAfterUpdate::RecoveryOnly,
             true
         ));
+    }
+
+    #[test]
+    fn manual_one_shot_selection_applies_when_auto_select_is_off() {
+        assert!(should_apply_best_node(false, false, true));
+        assert!(should_apply_best_node(false, true, true));
+        assert!(!should_apply_best_node(false, false, false));
+    }
+
+    #[test]
+    fn stale_auto_selection_is_ignored_after_auto_select_is_turned_off() {
+        assert!(!should_apply_best_node(true, false, true));
+        assert!(should_apply_best_node(true, true, true));
+        assert!(!should_apply_best_node(true, true, false));
     }
 
     #[test]
