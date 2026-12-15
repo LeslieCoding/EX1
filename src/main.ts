@@ -34,7 +34,8 @@ interface CoreUpdateResult {
 
 type CorePreference = 'auto' | 'xray' | 'mihomo'
 type CoreKind = 'xray' | 'mihomo'
-type SelectionStrategy = 'latency' | 'stable' | 'quality'
+type SelectionStrategy = 'latency' | 'stable' | 'quality' | 'adaptive'
+type CoreActivationPolicy = 'immediate' | 'idle' | 'manual'
 
 interface QualityScore {
   total: number | null
@@ -58,6 +59,18 @@ interface DiagnosticsSnapshot {
   current_node_id: string | null
   strategy: SelectionStrategy
   quality: QualityScore | null
+  latency_trend: number[]
+  connection_since: number | null
+  core_cpu_seconds: number | null
+  core_rss_bytes: number | null
+  core_throughput_mbps: number | null
+  active_transfer: boolean
+  subscription_revision: number
+}
+
+interface RefreshProgress {
+  completed: number
+  total: number
 }
 
 interface AppState {
@@ -76,11 +89,13 @@ interface AppState {
   auto_update: boolean
   core_preference: CorePreference
   selection_strategy: SelectionStrategy
+  core_activation_policy: CoreActivationPolicy
   diagnostics: DiagnosticsSnapshot | null
   active_core: CoreKind | null
   update: UpdateInfo | null
   running: boolean
   refreshing: boolean
+  refresh_progress: RefreshProgress | null
   xray_core_version: string
   mihomo_core_version: string
   last_error: string | null
@@ -117,6 +132,7 @@ const elements = {
   tunToggle: byId<HTMLInputElement>('tun-toggle'),
   coreSelect: byId<HTMLSelectElement>('core-select'),
   strategySelect: byId<HTMLSelectElement>('strategy-select'),
+  activationPolicySelect: byId<HTMLSelectElement>('activation-policy-select'),
   coreStatus: byId<HTMLElement>('core-status'),
   diagnosticsSummary: byId<HTMLSpanElement>('diagnostics-summary'),
   diagState: byId<HTMLElement>('diag-state'),
@@ -130,6 +146,12 @@ const elements = {
   diagJitter: byId<HTMLElement>('diag-jitter'),
   diagFailures: byId<HTMLElement>('diag-failures'),
   diagChecked: byId<HTMLElement>('diag-checked'),
+  diagTrend: byId<HTMLElement>('diag-trend'),
+  diagDuration: byId<HTMLElement>('diag-duration'),
+  diagResource: byId<HTMLElement>('diag-resource'),
+  diagThroughput: byId<HTMLElement>('diag-throughput'),
+  diagRevision: byId<HTMLElement>('diag-revision'),
+  diagExport: byId<HTMLButtonElement>('diag-export'),
   proxyPort: byId<HTMLInputElement>('proxy-port'),
   updateInterval: byId<HTMLSelectElement>('update-interval'),
   autoUpdateToggle: byId<HTMLInputElement>('auto-update-toggle'),
@@ -435,6 +457,8 @@ function renderConnection(): void {
   elements.coreSelect.disabled = !canInteract()
   elements.strategySelect.value = state?.selection_strategy ?? 'latency'
   elements.strategySelect.disabled = !canInteract()
+  elements.activationPolicySelect.value = state?.core_activation_policy ?? 'immediate'
+  elements.activationPolicySelect.disabled = !canInteract()
 
   elements.autoSelectToggle.checked = pendingAutoSelect ?? state?.auto_select ?? false
   elements.autoSelectToggle.disabled = !canInteract() || pendingAutoSelect !== null
@@ -455,9 +479,9 @@ function renderConnection(): void {
   elements.autoUpdateToggle.disabled = !canInteract()
 
   const coreUpdating = busy === 'core-update'
-  elements.checkCoreUpdate.disabled = !canInteract() || coreUpdating
+  elements.checkCoreUpdate.disabled = !canInteract() && !coreUpdating
   elements.checkCoreUpdate.classList.toggle('is-busy', coreUpdating)
-  elements.checkCoreUpdateLabel.textContent = coreUpdating ? '核心更新中…' : '核心更新'
+  elements.checkCoreUpdateLabel.textContent = coreUpdating ? '取消核心更新' : '核心更新'
   elements.checkCoreUpdate.title = state
     ? `当前核心：Xray ${state.xray_core_version} / Mihomo ${state.mihomo_core_version}`
     : '检查并更新 Xray / Mihomo 官方核心'
@@ -659,23 +683,38 @@ function renderActions(): void {
   elements.updateAll.disabled = !canInteract() || (state?.subscriptions.length ?? 0) === 0
   elements.updateAll.classList.toggle('is-loading', busy === 'update-all')
   elements.updateAllLabel.textContent = busy === 'update-all' ? '正在更新全部…' : '更新全部订阅'
-  const refreshing = busy === 'refresh-best' || state?.refreshing === true
-  elements.refreshBest.disabled = !canInteract() || refreshing || busy === 'auto-select' || currentNodes().length === 0
+  const refreshing = state?.refreshing === true
+  elements.refreshBest.disabled = !canInteract() || busy === 'auto-select' || currentNodes().length === 0
   elements.refreshBest.classList.toggle('is-loading', refreshing)
-  elements.refreshBestLabel.textContent = refreshing ? '后台测速…' : '立即选优'
+  const progress = state?.refresh_progress ?? null
+  elements.refreshBestLabel.textContent = refreshing
+    ? progress && progress.total > 0
+      ? `取消测速 ${progress.completed}/${progress.total}`
+      : '取消测速'
+    : '立即选优'
   elements.refreshBest.title = !subscription
     ? '请先选择订阅'
     : refreshing
-      ? '正在测速并选择最佳节点'
-      : state?.auto_select
-        ? '后台并行测速，不影响当前连接'
-        : '重新测速并切换到延迟最低的节点'
+      ? '点击取消本轮节点选优'
+      : '测速并按当前选优策略切换节点'
 }
 
 function strategyLabel(strategy: SelectionStrategy | undefined): string {
   if (strategy === 'stable') return '稳定优先'
   if (strategy === 'quality') return '综合质量'
+  if (strategy === 'adaptive') return '自适应'
   return '最低延迟'
+}
+
+function formatDuration(since: number | null | undefined): string {
+  if (since === null || since === undefined) return '未知'
+  const seconds = Math.max(0, Math.floor((Date.now() - since) / 1000))
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const rest = seconds % 60
+  if (hours > 0) return `${hours} 小时 ${minutes} 分`
+  if (minutes > 0) return `${minutes} 分 ${rest} 秒`
+  return `${rest} 秒`
 }
 
 function connectionStateLabel(value: string | undefined): string {
@@ -683,7 +722,11 @@ function connectionStateLabel(value: string | undefined): string {
     case 'connected': return '已连接'
     case 'degraded': return '连接降级'
     case 'recovering': return '正在自愈'
+    case 'connecting': return '正在连接'
+    case 'stopping': return '正在停止'
+    case 'error':
     case 'failed': return '连接失败'
+    case 'disconnected':
     case 'stopped': return '未连接'
     default: return value || '未知'
   }
@@ -729,6 +772,24 @@ function renderDiagnostics(): void {
     ? `${diagnostics.consecutive_failures} 次 / ${diagnostics.recovery_attempts} 次`
     : '—'
   elements.diagChecked.textContent = formatTimestamp(diagnostics?.last_check_at)
+  const trend = diagnostics?.latency_trend ?? []
+  elements.diagTrend.textContent = trend.length > 0
+    ? trend.map((value) => `${value}ms`).join(' → ')
+    : '未知'
+  elements.diagDuration.textContent = formatDuration(diagnostics?.connection_since ?? null)
+  const cpu = diagnostics?.core_cpu_seconds
+  const rss = diagnostics?.core_rss_bytes
+  elements.diagResource.textContent = cpu === null || cpu === undefined
+    && (rss === null || rss === undefined)
+    ? '未知'
+    : `${cpu === null || cpu === undefined ? '未知' : `${cpu.toFixed(1)} 秒`} / ${rss === null || rss === undefined ? '未知' : `${(rss / 1024 / 1024).toFixed(1)} MB`}`
+  elements.diagThroughput.textContent = diagnostics?.core_throughput_mbps === null || diagnostics?.core_throughput_mbps === undefined
+    ? `未知${diagnostics?.active_transfer ? ' · 传输活跃' : ''}`
+    : `${diagnostics.core_throughput_mbps.toFixed(2)} Mbps${diagnostics.active_transfer ? ' · 传输活跃' : ''}`
+  elements.diagRevision.textContent = diagnostics
+    ? `#${diagnostics.subscription_revision}`
+    : '—'
+  elements.diagExport.disabled = !canInteract()
 }
 
 function renderDialogState(): void {
@@ -746,7 +807,14 @@ function renderDialogState(): void {
   })
 }
 
+let hiddenRenderPending = false
+
 function render(): void {
+  if (document.visibilityState === 'hidden') {
+    hiddenRenderPending = true
+    return
+  }
+  hiddenRenderPending = false
   renderStatus()
   renderError()
   renderConnection()
@@ -792,7 +860,21 @@ elements.updateAll.addEventListener('click', () => {
 })
 
 elements.refreshBest.addEventListener('click', () => {
-  void runCommand('refresh-best', 'refresh_best_node', undefined, '已重新测速并选择最佳节点')
+  if (appState?.refreshing) {
+    void runCommand('refresh-cancel', 'cancel_refresh', undefined, '已取消本轮选优')
+    return
+  }
+  void runCommand('refresh-best', 'start_refresh_best_node', undefined, '已开始测速选优')
+})
+
+elements.diagExport.addEventListener('click', async () => {
+  if (!canInteract()) return
+  try {
+    const result = await invoke<{ path: string }>('export_diagnostics')
+    showToast(`诊断已导出：${result.path}`)
+  } catch (error) {
+    showError(`导出诊断失败：${formatError(error)}`)
+  }
 })
 
 elements.proxyToggle.addEventListener('click', () => {
@@ -838,6 +920,12 @@ elements.strategySelect.addEventListener('change', () => {
   void runCommand('strategy', 'set_selection_strategy', { strategy }, `选优策略已切换为 ${strategyLabel(strategy)}`)
 })
 
+elements.activationPolicySelect.addEventListener('change', () => {
+  const policy = elements.activationPolicySelect.value as CoreActivationPolicy
+  const label = policy === 'idle' ? '空闲' : policy === 'manual' ? '手动' : '立即'
+  void runCommand('activation-policy', 'set_core_activation_policy', { policy }, `核心更新激活策略已设为${label}`)
+})
+
 elements.proxyPort.addEventListener('change', () => {
   const port = Number(elements.proxyPort.value)
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
@@ -859,6 +947,15 @@ elements.autoUpdateToggle.addEventListener('change', () => {
 })
 
 elements.checkCoreUpdate.addEventListener('click', async () => {
+  if (busy === 'core-update') {
+    try {
+      await invoke('cancel_core_update')
+      showToast('已请求取消核心更新')
+    } catch (error) {
+      showError(`取消失败：${formatError(error)}`)
+    }
+    return
+  }
   if (!canInteract()) return
   busy = 'core-update'
   localError = null
@@ -1009,7 +1106,10 @@ window.addEventListener('focus', () => {
 })
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && appState !== null) void loadState(true)
+  if (document.visibilityState === 'visible') {
+    if (hiddenRenderPending) render()
+    if (appState !== null) void loadState(true)
+  }
 })
 
 window.setInterval(() => {

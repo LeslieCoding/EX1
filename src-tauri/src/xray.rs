@@ -7,11 +7,15 @@ use serde_json::json;
 use std::{
     ffi::c_void,
     fs,
+    io::{Read, Write},
     net::{SocketAddr, TcpStream},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::OnceLock,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::AtomicBool,
+    },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, path::BaseDirectory};
@@ -51,7 +55,73 @@ unsafe extern "system" {
     fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
     fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetProcessTimes(
+        process: *mut c_void,
+        creation: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
+    fn GetProcessIoCounters(process: *mut c_void, counters: *mut IoCounters) -> i32;
+    fn GetDiskFreeSpaceExW(
+        directory: *const u16,
+        free_available: *mut u64,
+        total: *mut u64,
+        total_free: *mut u64,
+    ) -> i32;
 }
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+impl FileTime {
+    fn as_u64(self) -> u64 {
+        ((self.high as u64) << 32) | self.low as u64
+    }
+}
+
+#[link(name = "psapi")]
+unsafe extern "system" {
+    fn GetProcessMemoryInfo(
+        process: *mut c_void,
+        counters: *mut ProcessMemoryCounters,
+        size: u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct IoCounters {
+    read_operations: u64,
+    write_operations: u64,
+    other_operations: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    other_bytes: u64,
+}
+
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+const PROCESS_VM_READ: u32 = 0x0010;
+const THREAD_ACCESS: u32 = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
 
 struct OwnedHandle(*mut c_void);
 
@@ -176,24 +246,74 @@ pub fn cleanup_startup_cores(port: u16) -> Result<()> {
     cleanup_cores(true).map(|_| ())
 }
 
+#[derive(Default, Clone, Copy)]
+struct ResourceState {
+    rss_bytes: Option<u64>,
+    cpu_seconds: Option<f64>,
+    io_bytes: Option<u64>,
+    sampled_at_ms: i64,
+    throughput_mbps: Option<f64>,
+}
+
+fn query_core_resources(pid: u32) -> ResourceState {
+    let Some(handle) = OwnedHandle::new(unsafe {
+        OpenProcess(THREAD_ACCESS | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    }) else {
+        return ResourceState::default();
+    };
+    let mut memory = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..Default::default()
+    };
+    let rss_bytes = (unsafe {
+        GetProcessMemoryInfo(handle.0, &mut memory, memory.cb)
+    } != 0)
+        .then_some(memory.working_set_size as u64);
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let cpu_seconds = (unsafe {
+        GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user)
+    } != 0)
+        .then(|| (kernel.as_u64() + user.as_u64()) as f64 / 10_000_000.0);
+    let mut io = IoCounters::default();
+    let io_bytes = (unsafe { GetProcessIoCounters(handle.0, &mut io) } != 0)
+        .then_some(io.read_bytes.saturating_add(io.write_bytes));
+    ResourceState {
+        rss_bytes,
+        cpu_seconds,
+        io_bytes,
+        sampled_at_ms: crate::quality::now_ms(),
+        throughput_mbps: None,
+    }
+}
+
 pub struct RuntimeState {
     pub persisted: PersistedState,
     pub running: bool,
     pub last_error: Option<String>,
     pub update: Option<crate::update::UpdateInfo>,
     pub refreshing: bool,
+    pub refresh_progress: Option<crate::models::RefreshProgress>,
+    pub refresh_cancel: Arc<AtomicBool>,
+    pub pending_core_activation: Vec<String>,
     pub generation: u64,
+    pub subscription_revision: u64,
     active_core: Option<CoreKind>,
     active_node: Option<Node>,
     active_port: Option<u16>,
     active_tun: bool,
     child: Option<Child>,
     pub switch_decider: crate::quality::SwitchDecider,
+    pub connection_state: Option<String>,
+    pub connection_since: Option<i64>,
     pub connection_reason: Option<String>,
     pub last_switch_reason: Option<String>,
     pub last_check_at: Option<i64>,
     pub consecutive_failures: u32,
     pub recovery_attempts: u32,
+    resource_sample: Mutex<Option<ResourceState>>,
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -227,18 +347,25 @@ impl RuntimeState {
             last_error: None,
             update: None,
             refreshing: false,
+            refresh_progress: None,
+            refresh_cancel: Arc::new(AtomicBool::new(false)),
+            pending_core_activation: Vec::new(),
             generation: 0,
+            subscription_revision: 0,
             active_core: None,
             active_node: None,
             active_port: None,
             active_tun: false,
             child: None,
             switch_decider: crate::quality::SwitchDecider::default(),
+            connection_state: Some("disconnected".into()),
+            connection_since: None,
             connection_reason: None,
             last_switch_reason: None,
             last_check_at: None,
             consecutive_failures: 0,
             recovery_attempts: 0,
+            resource_sample: Mutex::new(None),
         };
         if migrated {
             crate::logging::info("旧版默认订阅更新间隔已一次性迁移为 15 分钟");
@@ -253,18 +380,21 @@ impl RuntimeState {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    pub fn bump_subscription_revision(&mut self) {
+        self.subscription_revision = self.subscription_revision.wrapping_add(1);
+    }
+
     pub fn save(&self) -> Result<()> {
         let path = config_file();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        crate::paths::restrict_permissions(&path);
         let temporary = path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(&self.persisted)?;
         fs::write(&temporary, &text)?;
-        if fs::rename(&temporary, &path).is_err() {
-            fs::copy(&temporary, &path)?;
-            let _ = fs::remove_file(&temporary);
-        }
+        crate::core_update::atomic_replace(&temporary, &path)?;
+        crate::paths::restrict_permissions(&path);
         Ok(())
     }
 
@@ -277,8 +407,48 @@ impl RuntimeState {
             self.active_core,
         );
         public.refreshing = self.refreshing;
+        public.refresh_progress = self.refresh_progress.clone();
         public.diagnostics = self.diagnostics();
         public
+    }
+
+    fn sample_resources(&self) -> ResourceState {
+        let current = self
+            .child
+            .as_ref()
+            .map(|child| query_core_resources(child.id()))
+            .unwrap_or_default();
+        let mut guard = self
+            .resource_sample
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.io_bytes.is_some() || current.rss_bytes.is_some() {
+            let mut next = current;
+            if let Some(previous) = *guard
+                && next.sampled_at_ms > previous.sampled_at_ms
+                && let (Some(previous_bytes), Some(current_bytes)) =
+                    (previous.io_bytes, next.io_bytes)
+            {
+                let seconds = (next.sampled_at_ms - previous.sampled_at_ms) as f64 / 1000.0;
+                if seconds > 0.0 {
+                    next.throughput_mbps = Some(
+                        (current_bytes.saturating_sub(previous_bytes) as f64 * 8.0
+                            / 1_000_000.0
+                            / seconds)
+                            .max(0.0),
+                    );
+                }
+            }
+            *guard = Some(next);
+            next
+        } else {
+            *guard = None;
+            ResourceState::default()
+        }
+    }
+
+    pub fn is_transfer_active(&self) -> bool {
+        self.sample_resources().throughput_mbps.unwrap_or(0.0) >= 0.2
     }
 
     pub fn diagnostics(&self) -> crate::models::DiagnosticsSnapshot {
@@ -292,7 +462,16 @@ impl RuntimeState {
             .current_node()
             .ok()
             .map(|node| crate::quality::stable_node_id(namespace, &node));
-        let connection_state = if self.running {
+        let connection_state = if let Some(explicit) = self.connection_state.as_deref() {
+            match explicit {
+                "connecting" | "stopping" | "error" | "disconnected" => explicit,
+                _ if self.running && self.consecutive_failures >= 2 => "degraded",
+                _ if self.running => "connected",
+                _ if self.persisted.proxy_enabled && self.recovery_attempts > 0 => "recovering",
+                _ if self.persisted.proxy_enabled => "error",
+                _ => "disconnected",
+            }
+        } else if self.running {
             if self.consecutive_failures >= 2 {
                 "degraded"
             } else {
@@ -302,11 +481,16 @@ impl RuntimeState {
             if self.recovery_attempts > 0 {
                 "recovering"
             } else {
-                "failed"
+                "error"
             }
         } else {
-            "stopped"
+            "disconnected"
         };
+        let resources = self.sample_resources();
+        let quality_entry = current_id
+            .as_ref()
+            .and_then(|id| self.persisted.quality.get(id));
+        let throughput_mbps = resources.throughput_mbps;
         crate::models::DiagnosticsSnapshot {
             connection_state: connection_state.to_owned(),
             reason: self
@@ -319,12 +503,16 @@ impl RuntimeState {
             recovery_attempts: self.recovery_attempts,
             current_node_id: current_id.clone(),
             strategy: self.persisted.selection_strategy,
-            quality: current_id.and_then(|id| {
-                self.persisted
-                    .quality
-                    .get(&id)
-                    .map(|samples| samples.score(now))
-            }),
+            quality: quality_entry.map(|samples| samples.score(now)),
+            latency_trend: quality_entry
+                .map(|samples| samples.latency_trend(8))
+                .unwrap_or_default(),
+            connection_since: self.connection_since,
+            core_cpu_seconds: resources.cpu_seconds,
+            core_rss_bytes: resources.rss_bytes,
+            core_throughput_mbps: throughput_mbps,
+            active_transfer: throughput_mbps.unwrap_or(0.0) >= 0.2,
+            subscription_revision: self.subscription_revision,
         }
     }
 
@@ -366,6 +554,32 @@ impl RuntimeState {
     }
 
     pub fn restart(&mut self) -> Result<()> {
+        self.connection_state = Some("connecting".into());
+        let result = self.restart_inner();
+        match &result {
+            Ok(()) => {
+                self.connection_state = Some(
+                    if self.consecutive_failures >= 2 {
+                        "degraded"
+                    } else {
+                        "connected"
+                    }
+                    .into(),
+                );
+                if self.connection_since.is_none() {
+                    self.connection_since = Some(crate::quality::now_ms());
+                }
+                self.connection_reason = None;
+            }
+            Err(error) => {
+                self.connection_state = Some(if self.running { "degraded" } else { "error" }.into());
+                self.connection_reason = Some(format!("{error:#}"));
+            }
+        }
+        result
+    }
+
+    fn restart_inner(&mut self) -> Result<()> {
         let node = self.current_node()?;
         let port = self.persisted.proxy_port;
         let tun_enabled = self.persisted.tun_enabled;
@@ -498,6 +712,12 @@ impl RuntimeState {
             let _ = fs::remove_file(&prepared.config_next);
             return Err(error);
         }
+        if let Err(error) = verify_core_connectivity(port) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&prepared.config_next);
+            return Err(error);
+        }
         if prepared.config_next != prepared.config_final {
             let _ = fs::remove_file(&prepared.config_final);
             if let Err(error) = fs::rename(&prepared.config_next, &prepared.config_final) {
@@ -524,12 +744,76 @@ impl RuntimeState {
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        self.connection_state = Some("stopping".into());
         let result = self.stop_core_process();
         self.active_node = None;
         self.active_port = None;
         self.active_tun = false;
+        self.connection_state = Some("disconnected".into());
+        self.connection_since = None;
+        self.connection_reason = None;
+        self.consecutive_failures = 0;
+        self.recovery_attempts = 0;
+        if let Ok(mut sample) = self.resource_sample.lock() {
+            *sample = None;
+        }
         result
     }
+}
+
+fn proxy_probe_http(port: u16, url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or(rest);
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let request = format!(
+        "GET {url} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: EX1-Verify\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buffer = [0u8; 256];
+    let Ok(read) = stream.read(&mut buffer) else {
+        return false;
+    };
+    let response = String::from_utf8_lossy(&buffer[..read]);
+    let Some(status_line) = response.lines().next() else {
+        return false;
+    };
+    status_line.contains(" 204 ") || status_line.contains(" 200 ")
+}
+
+fn physical_network_available() -> bool {
+    for address in ["1.1.1.1:443", "223.5.5.5:53"] {
+        if let Ok(socket) = address.parse::<SocketAddr>()
+            && TcpStream::connect_timeout(&socket, Duration::from_secs(2)).is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_core_connectivity(port: u16) -> Result<()> {
+    for url in [
+        "http://cp.cloudflare.com/generate_204",
+        "http://www.gstatic.com/generate_204",
+    ] {
+        if proxy_probe_http(port, url) {
+            return Ok(());
+        }
+    }
+    if !physical_network_available() {
+        crate::logging::info("物理网络不可用，跳过启动后的连通性验证（核心仍在监听）");
+        return Ok(());
+    }
+    Err(anyhow!("代理核心已监听端口 {port}，但授权测试端点无法通过代理连通"))
 }
 
 struct PreparedCore {
@@ -709,10 +993,18 @@ pub(crate) fn sync_bundled_mihomo_update() -> Result<()> {
     let Some(active) = crate::core_update::active_binary("mihomo") else {
         return Ok(());
     };
+    if !crate::core_update::active_is_healthy("mihomo") {
+        crate::logging::info("当前 Mihomo 版本尚未通过连通验证，暂不覆盖安装目录 mihomo.exe");
+        return Ok(());
+    }
     let target = bundled_mihomo_path();
     let active_size = fs::metadata(&active)?.len();
     if fs::metadata(&target).is_ok_and(|metadata| metadata.len() == active_size) {
         return Ok(());
+    }
+    let bundled_backup = target.with_extension("exe.bundled");
+    if target.exists() && !bundled_backup.exists() {
+        let _ = fs::copy(&target, &bundled_backup);
     }
     let temporary = target.with_extension("exe.partial");
     fs::copy(&active, &temporary)?;
@@ -1011,6 +1303,36 @@ mod tests {
             normalize_windows_path(prefixed),
             normalize_windows_path(plain)
         );
+    }
+
+    #[test]
+    fn proxy_probe_requires_2xx_from_local_proxy() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for response in [
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+            ] {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buffer = [0u8; 512];
+                    let _ = std::io::Read::read(&mut stream, &mut buffer);
+                    let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                }
+            }
+        });
+        assert!(super::proxy_probe_http(port, "http://cp.cloudflare.com/generate_204"));
+        assert!(!super::proxy_probe_http(port, "http://www.gstatic.com/generate_204"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn port_open_detects_occupied_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(super::port_open(port));
+        drop(listener);
     }
 
     #[test]

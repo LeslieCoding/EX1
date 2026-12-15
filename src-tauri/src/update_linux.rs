@@ -12,6 +12,8 @@ pub struct UpdateInfo {
     pub notes: String,
     pub url: String,
     pub available: bool,
+    #[serde(default)]
+    pub sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +76,7 @@ pub async fn check() -> Result<UpdateInfo> {
         notes: release.body.chars().take(800).collect(),
         url,
         available,
+        sha256: String::new(),
     })
 }
 

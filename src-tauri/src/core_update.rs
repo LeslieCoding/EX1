@@ -7,7 +7,10 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, Mutex as StdMutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use zip::ZipArchive;
@@ -26,6 +29,87 @@ const R2_MIRROR_PREFIX: &str = "https://pub-8286e45086784e198b295b51ef585870.r2.
 const MAX_ARCHIVE_ENTRIES: usize = 200;
 const MAX_ARCHIVE_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
 const MAX_CORE_BINARY_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 300 * 1024 * 1024;
+const MIN_FREE_SPACE: u64 = 128 * 1024 * 1024;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetDiskFreeSpaceExW(
+        directory: *const u16,
+        free_available: *mut u64,
+        total: *mut u64,
+        total_free: *mut u64,
+    ) -> i32;
+    fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+}
+
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+pub(crate) fn atomic_replace(temporary: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let from: Vec<u16> = temporary
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        if target.exists() {
+            let _ = fs::remove_file(target);
+        }
+        fs::rename(temporary, target).or_else(|_| {
+            fs::copy(temporary, target)?;
+            let _ = fs::remove_file(temporary);
+            Ok::<(), anyhow::Error>(())
+        })?;
+    }
+    Ok(())
+}
+
+fn free_disk_bytes(directory: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = directory
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(path.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    (ok != 0).then_some(available)
+}
+
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STATE_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+
+fn state_lock() -> &'static StdMutex<()> {
+    STATE_LOCK.get_or_init(|| StdMutex::new(()))
+}
+
+pub fn request_cancel() {
+    CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub fn clear_cancel() {
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+pub fn cancel_requested() -> bool {
+    CANCEL_REQUESTED.load(Ordering::SeqCst)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CoreState {
@@ -37,6 +121,14 @@ struct CoreState {
     xray_previous: Option<InstalledCore>,
     #[serde(default)]
     mihomo_previous: Option<InstalledCore>,
+    #[serde(default)]
+    xray_last_good: Option<InstalledCore>,
+    #[serde(default)]
+    mihomo_last_good: Option<InstalledCore>,
+    #[serde(default)]
+    xray_pending: Option<InstalledCore>,
+    #[serde(default)]
+    mihomo_pending: Option<InstalledCore>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +139,14 @@ struct InstalledCore {
     binary_path: String,
     binary_size: u64,
     installed_at: String,
+    #[serde(default)]
+    binary_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PartialMeta {
+    source: String,
+    etag: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,15 +207,12 @@ fn save_state(state: &CoreState) -> Result<()> {
     fs::create_dir_all(&root)?;
     let target = state_file();
     let temporary = root.join("state.json.tmp");
-    fs::write(&temporary, serde_json::to_string_pretty(state)?)?;
-    if target.exists() {
-        let _ = fs::remove_file(&target);
+    {
+        let mut file = File::create(&temporary)?;
+        file.write_all(serde_json::to_string_pretty(state)?.as_bytes())?;
+        file.sync_all()?;
     }
-    if fs::rename(&temporary, &target).is_err() {
-        fs::copy(&temporary, &target)?;
-        fs::remove_file(&temporary)?;
-    }
-    Ok(())
+    atomic_replace(&temporary, &target)
 }
 
 fn installed_valid(installed: &InstalledCore) -> bool {
@@ -124,6 +221,18 @@ fn installed_valid(installed: &InstalledCore) -> bool {
         && fs::metadata(path)
             .map(|metadata| metadata.len() == installed.binary_size)
             .unwrap_or(false)
+}
+
+fn installed_hash_valid(installed: &InstalledCore) -> bool {
+    if !installed_valid(installed) {
+        return false;
+    }
+    if installed.binary_sha256.is_empty() {
+        return true;
+    }
+    file_sha256(Path::new(&installed.binary_path))
+        .map(|hash| hash.eq_ignore_ascii_case(&installed.binary_sha256))
+        .unwrap_or(false)
 }
 
 pub fn active_binary(core: &str) -> Option<PathBuf> {
@@ -312,37 +421,173 @@ fn source_label(url: &str) -> String {
         .to_owned()
 }
 
+fn partial_meta_path(partial: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.meta.json", partial.display()))
+}
+
+fn read_partial_meta(partial: &Path) -> Option<PartialMeta> {
+    fs::read_to_string(partial_meta_path(partial))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+}
+
+fn write_partial_meta(partial: &Path, meta: &PartialMeta) {
+    let path = partial_meta_path(partial);
+    let temporary = path.with_extension("tmp");
+    if fs::write(&temporary, serde_json::to_string(meta).unwrap_or_default()).is_ok() {
+        let _ = atomic_replace(&temporary, &path);
+    }
+}
+
+fn remove_partial(partial: &Path) {
+    let _ = fs::remove_file(partial);
+    let _ = fs::remove_file(partial_meta_path(partial));
+}
+
+pub(crate) fn parse_content_range(header: &str, expected_start: u64, expected_total: u64) -> Result<u64> {
+    let rest = header
+        .trim()
+        .strip_prefix("bytes ")
+        .ok_or_else(|| anyhow!("Content-Range 格式无效：{header}"))?;
+    let (range, total) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow!("Content-Range 缺少总长度：{header}"))?;
+    let (start, end) = range
+        .split_once('-')
+        .ok_or_else(|| anyhow!("Content-Range 区间无效：{header}"))?;
+    let start: u64 = start.trim().parse().context("Content-Range 起点无效")?;
+    let end: u64 = end.trim().parse().context("Content-Range 终点无效")?;
+    let total: u64 = total.trim().parse().context("Content-Range 总长度无效")?;
+    if start != expected_start {
+        bail!("Content-Range 起点不一致：期望 {expected_start}，实际 {start}");
+    }
+    if end < start || end >= total {
+        bail!("Content-Range 区间越界：{header}");
+    }
+    if expected_total > 0 && total != expected_total {
+        bail!("Content-Range 总长度与官方资产不一致：{total}/{expected_total}");
+    }
+    Ok(end + 1)
+}
+
+fn etag_compatible(stored: &str, response: &str) -> bool {
+    stored.is_empty() || response.is_empty() || stored == response
+}
+
+fn partial_source_matches(meta_source: Option<&str>, source: &str) -> bool {
+    meta_source.is_some_and(|value| value == source)
+}
+
+fn is_symlink_mode(mode: Option<u32>) -> bool {
+    matches!(mode, Some(value) if value & 0o170000 == 0o120000)
+}
+
+fn select_rollback(
+    previous: Option<InstalledCore>,
+    last_good: Option<InstalledCore>,
+) -> Option<InstalledCore> {
+    previous
+        .filter(installed_valid)
+        .or_else(|| last_good.filter(installed_valid))
+}
+
+fn response_etag(response: &reqwest::Response) -> String {
+    response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned()
+}
+
 async fn download_once(
     url: &str,
     use_proxy: bool,
     partial: &Path,
     asset: &GithubAsset,
 ) -> Result<()> {
-    let existing = fs::metadata(partial).map(|metadata| metadata.len()).unwrap_or(0);
-    let existing = if asset.size > 0 && existing > asset.size {
-        let _ = fs::remove_file(partial);
-        0
-    } else {
-        existing
-    };
+    if cancel_requested() {
+        bail!("核心更新已取消");
+    }
+    if asset.size > MAX_DOWNLOAD_BYTES {
+        bail!("核心资产超过下载大小上限：{} 字节", asset.size);
+    }
+    let source = source_label(url);
+    let mut existing = fs::metadata(partial).map(|metadata| metadata.len()).unwrap_or(0);
+    if asset.size > 0 && existing > asset.size {
+        remove_partial(partial);
+        existing = 0;
+    }
+    if existing > 0 {
+        let meta = read_partial_meta(partial);
+        let consistent = partial_source_matches(meta.as_ref().map(|meta| meta.source.as_str()), &source)
+            && existing < asset.size.max(1);
+        if !consistent {
+            remove_partial(partial);
+            existing = 0;
+        }
+    }
+    let previous_meta = read_partial_meta(partial).unwrap_or_default();
     let client = http_client(600, use_proxy)?;
     let mut request = client.get(url);
     if existing > 0 {
         request = request.header("Range", format!("bytes={existing}-"));
+        if !previous_meta.etag.is_empty() {
+            request = request.header("If-Range", previous_meta.etag.clone());
+        }
     }
-    let mut response = request.send().await.context("连接下载服务器失败")?;
+    let mut response = tokio::time::timeout(Duration::from_secs(30), request.send())
+        .await
+        .context("连接下载服务器超时")?
+        .context("连接下载服务器失败")?;
     let status = response.status();
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
-        let _ = fs::remove_file(partial);
+        remove_partial(partial);
         bail!("断点区间失效，重新下载");
     }
     if !status.is_success() {
         bail!("核心下载服务器返回 HTTP {}", status.as_u16());
     }
-    let append = existing > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
-    if !append && existing > 0 {
-        let _ = fs::remove_file(partial);
+    if let Some(length) = response.content_length() {
+        let limit = if asset.size > 0 { asset.size } else { MAX_DOWNLOAD_BYTES };
+        if length > limit {
+            bail!("核心下载响应过大：{length} 字节");
+        }
     }
+    let append = existing > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
+    let response_etag = response_etag(&response);
+    if append {
+        let range_header = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .context("服务器返回 206 但缺少 Content-Range")?;
+        let range_end = parse_content_range(range_header, existing, asset.size)?;
+        if !etag_compatible(&previous_meta.etag, &response_etag) {
+            remove_partial(partial);
+            bail!("下载镜像 ETag 不一致，已清除旧分片重新下载");
+        }
+        let remaining = range_end.saturating_sub(existing);
+        if response
+            .content_length()
+            .is_some_and(|length| length != remaining)
+        {
+            remove_partial(partial);
+            bail!("Content-Range 与响应长度不一致");
+        }
+    } else if existing > 0 {
+        remove_partial(partial);
+        existing = 0;
+    }
+    let next_meta = PartialMeta {
+        source: source.clone(),
+        etag: if response_etag.is_empty() {
+            previous_meta.etag.clone()
+        } else {
+            response_etag.clone()
+        },
+    };
+    write_partial_meta(partial, &next_meta);
     let mut file = OpenOptions::new()
         .create(true)
         .append(append)
@@ -359,9 +604,22 @@ async fn download_once(
         source_label(url),
         status.as_u16()
     ));
-    while let Some(chunk) = response.chunk().await.context("读取核心数据失败")? {
-        file.write_all(&chunk)?;
+    loop {
+        if cancel_requested() {
+            bail!("核心更新已取消");
+        }
+        let chunk = tokio::time::timeout(Duration::from_secs(60), response.chunk())
+            .await
+            .context("读取核心数据超时")?
+            .context("读取核心数据失败")?;
+        let Some(chunk) = chunk else { break };
         downloaded += chunk.len() as u64;
+        let limit = if asset.size > 0 { asset.size } else { MAX_DOWNLOAD_BYTES };
+        if downloaded > limit {
+            remove_partial(partial);
+            bail!("核心包下载超过官方大小上限");
+        }
+        file.write_all(&chunk)?;
         if downloaded >= next_log {
             let percent = if asset.size > 0 {
                 (downloaded * 100 / asset.size).min(100)
@@ -382,9 +640,10 @@ async fn download_once(
     }
     let actual = file_sha256(partial)?;
     if !actual.eq_ignore_ascii_case(&asset.digest) {
-        let _ = fs::remove_file(partial);
-        bail!("核心包 SHA-256 校验失败");
+        remove_partial(partial);
+        bail!("核心包 SHA-256 校验失败，已隔离并删除损坏分片");
     }
+    write_partial_meta(partial, &next_meta);
     crate::logging::info(&format!(
         "核心下载校验通过：{}（{downloaded} 字节，SHA-256 {actual}）",
         asset.name
@@ -395,11 +654,24 @@ async fn download_once(
 async fn download_asset(core: &str, release: &ReleaseInfo) -> Result<PathBuf> {
     let directory = core_root().join("downloads");
     fs::create_dir_all(&directory)?;
+    let needed = release
+        .asset
+        .size
+        .saturating_add(MIN_FREE_SPACE)
+        .max(MIN_FREE_SPACE);
+    if let Some(free) = free_disk_bytes(&directory)
+        && free < needed
+    {
+        bail!("磁盘剩余空间不足：需要至少 {} MB，可用 {} MB", needed / 1024 / 1024, free / 1024 / 1024);
+    }
     let partial = directory.join(format!("{core}-{}.partial", release.asset.name));
     let urls = download_urls(core, release);
     let mut last_error: Option<anyhow::Error> = None;
     for round in 0..2 {
         for url in &urls {
+            if cancel_requested() {
+                bail!("核心更新已取消");
+            }
             for use_proxy in [false, true] {
                 if use_proxy && !proxy_available() {
                     continue;
@@ -413,6 +685,9 @@ async fn download_asset(core: &str, release: &ReleaseInfo) -> Result<PathBuf> {
                             source_label(url),
                             if use_proxy { "系统代理" } else { "直连" }
                         ));
+                        if cancel_requested() {
+                            return Err(anyhow!("核心更新已取消"));
+                        }
                         last_error = Some(error);
                     }
                 }
@@ -451,11 +726,8 @@ fn extract_core_binary(core: &str, release: &ReleaseInfo, archive_path: &Path) -
         if !safe_entry_name(&name) {
             bail!("核心归档包含不安全路径：{name}");
         }
-        if let Some(mode) = entry.unix_mode() {
-            let kind = mode & 0o170000;
-            if kind == 0o120000 {
-                bail!("核心归档包含符号链接：{name}");
-            }
+        if is_symlink_mode(entry.unix_mode()) {
+            bail!("核心归档包含符号链接：{name}");
         }
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
         if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED {
@@ -562,13 +834,15 @@ async fn install_core(core: &str, release: &ReleaseInfo) -> Result<InstalledCore
         }
     };
     let binary_size = fs::metadata(&staged)?.len();
+    let binary_sha256 = file_sha256(&staged)?;
     if target.exists() {
         let _ = fs::remove_file(&target);
     }
     fs::rename(&staged, &target)?;
     let _ = fs::remove_file(&archive);
+    let _ = fs::remove_file(partial_meta_path(&archive));
     crate::logging::info(&format!(
-        "核心已安装：{core} {} -> {}（{}）",
+        "核心已安装：{core} {} -> {}（{}，SHA-256 {binary_sha256}）",
         release.tag,
         target.to_string_lossy(),
         version_line
@@ -580,12 +854,14 @@ async fn install_core(core: &str, release: &ReleaseInfo) -> Result<InstalledCore
         binary_path: target.to_string_lossy().to_string(),
         binary_size,
         installed_at: chrono::Local::now().to_rfc3339(),
+        binary_sha256,
     })
 }
 
 pub async fn check_and_update() -> Result<CoreUpdateOutcome> {
     let lock = update_lock();
     let _guard = lock.lock().await;
+    clear_cancel();
     let mut state = read_state();
     let mut updated = Vec::new();
     let mut errors = Vec::new();
@@ -617,6 +893,11 @@ pub async fn check_and_update() -> Result<CoreUpdateOutcome> {
                             .filter(|entry| installed_valid(entry))
                             .map(|entry| entry.tag.clone())
                             .unwrap_or_default(),
+                        state
+                            .xray_last_good
+                            .as_ref()
+                            .map(|entry| entry.tag.clone())
+                            .unwrap_or_default(),
                     ];
                     if state.xray.as_ref().is_some_and(installed_valid) {
                         state.xray_previous = state.xray.clone();
@@ -624,6 +905,7 @@ pub async fn check_and_update() -> Result<CoreUpdateOutcome> {
                         state.xray_previous = None;
                     }
                     let tag = installed.tag.clone();
+                    state.xray_pending = Some(installed.clone());
                     state.xray = Some(installed);
                     updated.push(format!("Xray {tag}"));
                     if let Err(error) = save_state(&state) {
@@ -671,6 +953,11 @@ pub async fn check_and_update() -> Result<CoreUpdateOutcome> {
                             .filter(|entry| installed_valid(entry))
                             .map(|entry| entry.tag.clone())
                             .unwrap_or_default(),
+                        state
+                            .mihomo_last_good
+                            .as_ref()
+                            .map(|entry| entry.tag.clone())
+                            .unwrap_or_default(),
                     ];
                     if state.mihomo.as_ref().is_some_and(installed_valid) {
                         state.mihomo_previous = state.mihomo.clone();
@@ -678,6 +965,7 @@ pub async fn check_and_update() -> Result<CoreUpdateOutcome> {
                         state.mihomo_previous = None;
                     }
                     let tag = installed.tag.clone();
+                    state.mihomo_pending = Some(installed.clone());
                     state.mihomo = Some(installed);
                     updated.push(format!("Mihomo {tag}"));
                     if let Err(error) = save_state(&state) {
@@ -710,9 +998,6 @@ pub async fn check_and_update() -> Result<CoreUpdateOutcome> {
             crate::logging::error(&format!("核心更新失败项：{error}"));
         }
     }
-    if let Err(error) = crate::xray::sync_bundled_mihomo_update() {
-        crate::logging::error(&format!("同步安装目录 mihomo.exe 失败：{error:#}"));
-    }
     Ok(CoreUpdateOutcome {
         xray,
         mihomo,
@@ -721,25 +1006,102 @@ pub async fn check_and_update() -> Result<CoreUpdateOutcome> {
     })
 }
 
-pub fn rollback_updated(updated: &[String]) -> Vec<String> {
+pub fn pending_cores() -> Vec<String> {
+    let state = read_state();
+    let mut pending = Vec::new();
+    if let Some(entry) = state.xray_pending.as_ref() {
+        pending.push(format!("Xray {}", entry.tag));
+    }
+    if let Some(entry) = state.mihomo_pending.as_ref() {
+        pending.push(format!("Mihomo {}", entry.tag));
+    }
+    pending
+}
+
+pub fn active_is_healthy(core: &str) -> bool {
+    let state = read_state();
+    let (active, last_good) = if core == "xray" {
+        (state.xray.as_ref(), state.xray_last_good.as_ref())
+    } else {
+        (state.mihomo.as_ref(), state.mihomo_last_good.as_ref())
+    };
+    match (active, last_good) {
+        (Some(active), Some(good)) => {
+            active.tag == good.tag && installed_hash_valid(good) && installed_valid(active)
+        }
+        _ => false,
+    }
+}
+
+pub fn mark_healthy(updated: &[String]) {
+    let _guard = state_lock().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut state = read_state();
-    let mut rolled_back = Vec::new();
+    let mut changed = false;
     if updated.iter().any(|item| item.starts_with("Xray "))
-        && let Some(previous) = state.xray_previous.take().filter(|entry| installed_valid(entry))
+        && let Some(current) = state.xray.clone().filter(|entry| installed_hash_valid(entry))
     {
-        rolled_back.push(format!("Xray {}", previous.tag));
-        state.xray = Some(previous);
+        state.xray_last_good = Some(current);
+        state.xray_pending = None;
+        changed = true;
     }
     if updated.iter().any(|item| item.starts_with("Mihomo "))
-        && let Some(previous) = state.mihomo_previous.take().filter(|entry| installed_valid(entry))
+        && let Some(current) = state.mihomo.clone().filter(|entry| installed_hash_valid(entry))
     {
-        rolled_back.push(format!("Mihomo {}", previous.tag));
-        state.mihomo = Some(previous);
+        state.mihomo_last_good = Some(current);
+        state.mihomo_pending = None;
+        changed = true;
+    }
+    if changed {
+        if let Err(error) = save_state(&state) {
+            crate::logging::error(&format!("保存核心健康标记失败：{error:#}"));
+            return;
+        }
+        if let Err(error) = crate::xray::sync_bundled_mihomo_update() {
+            crate::logging::error(&format!("同步安装目录 mihomo.exe 失败：{error:#}"));
+        }
+        crate::logging::info(&format!(
+            "核心已通过启动与连通验证，标记为 last-known-good：{}",
+            updated.join("、")
+        ));
+    }
+}
+
+pub fn rollback_updated(updated: &[String]) -> Vec<String> {
+    let _guard = state_lock().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = read_state();
+    let mut rolled_back = Vec::new();
+    if updated.iter().any(|item| item.starts_with("Xray ")) {
+        let rollback = select_rollback(state.xray_previous.clone(), state.xray_last_good.clone());
+        if let Some(previous) = rollback {
+            rolled_back.push(format!("Xray {}", previous.tag));
+            state.xray = Some(previous);
+            state.xray_pending = None;
+        }
+    }
+    if updated.iter().any(|item| item.starts_with("Mihomo ")) {
+        let rollback = select_rollback(state.mihomo_previous.clone(), state.mihomo_last_good.clone());
+        if let Some(previous) = rollback {
+            rolled_back.push(format!("Mihomo {}", previous.tag));
+            state.mihomo = Some(previous);
+            state.mihomo_pending = None;
+        }
     }
     if !rolled_back.is_empty() {
         if let Err(error) = save_state(&state) {
             crate::logging::error(&format!("核心回滚状态保存失败：{error:#}"));
         }
+        let keep_xray: Vec<String> = [state.xray.as_ref(), state.xray_previous.as_ref(), state.xray_last_good.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.tag.clone())
+            .collect();
+        let keep_mihomo: Vec<String> = [state.mihomo.as_ref(), state.mihomo_previous.as_ref(), state.mihomo_last_good.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.tag.clone())
+            .collect();
+        prune_versions("xray", &keep_xray);
+        prune_versions("mihomo", &keep_mihomo);
         if let Err(error) = crate::xray::sync_bundled_mihomo_update() {
             crate::logging::error(&format!("回滚后同步 mihomo.exe 失败：{error:#}"));
         }
@@ -749,7 +1111,11 @@ pub fn rollback_updated(updated: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GithubAsset, GithubRelease, file_sha256, safe_entry_name, select_asset};
+    use super::{
+        GithubAsset, GithubRelease, InstalledCore, atomic_replace, cancel_requested, clear_cancel,
+        etag_compatible, file_sha256, is_symlink_mode, parse_content_range,
+        partial_source_matches, request_cancel, safe_entry_name, select_asset, select_rollback,
+    };
     use std::{
         fs,
         io::Write,
@@ -815,5 +1181,78 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn validates_content_range_start_and_total() {
+        assert_eq!(parse_content_range("bytes 100-199/1000", 100, 1000).unwrap(), 200);
+        assert!(parse_content_range("bytes 0-99/1000", 100, 1000).is_err());
+        assert!(parse_content_range("bytes 100-199/999", 100, 1000).is_err());
+        assert!(parse_content_range("bytes 100-200/200", 100, 200).is_err());
+        assert!(parse_content_range("bytes */1000", 100, 1000).is_err());
+    }
+
+    #[test]
+    fn cancellation_flag_is_observable_and_resettable() {
+        clear_cancel();
+        assert!(!cancel_requested());
+        request_cancel();
+        assert!(cancel_requested());
+        clear_cancel();
+        assert!(!cancel_requested());
+    }
+
+    #[test]
+    fn archive_symlinks_and_mirror_etag_rules_are_rejected() {
+        assert!(is_symlink_mode(Some(0o120777)));
+        assert!(!is_symlink_mode(Some(0o100755)));
+        assert!(!is_symlink_mode(None));
+        assert!(etag_compatible("", "abc"));
+        assert!(etag_compatible("abc", ""));
+        assert!(etag_compatible("abc", "abc"));
+        assert!(!etag_compatible("abc", "def"));
+        assert!(partial_source_matches(Some("ghfast.top"), "ghfast.top"));
+        assert!(!partial_source_matches(Some("other"), "ghfast.top"));
+        assert!(!partial_source_matches(None, "ghfast.top"));
+    }
+
+    #[test]
+    fn rollback_prefers_previous_then_last_known_good() {
+        let entry = |tag: &str, path: &str| InstalledCore {
+            tag: tag.into(),
+            asset: "a.zip".into(),
+            asset_sha256: "hash".into(),
+            binary_path: path.into(),
+            binary_size: 0,
+            installed_at: String::new(),
+            binary_sha256: String::new(),
+        };
+        let missing = entry("old", "Z:/definitely-missing/ex1-core.exe");
+        let real_path = std::env::temp_dir().join("ex1-rollback-good.bin");
+        fs::write(&real_path, b"ok").unwrap();
+        let mut good = entry("good", real_path.to_string_lossy().as_ref());
+        good.binary_size = 2;
+        assert!(select_rollback(Some(missing.clone()), Some(good.clone())).is_some());
+        assert_eq!(
+            select_rollback(Some(missing.clone()), Some(good.clone())).unwrap().tag,
+            "good"
+        );
+        assert!(select_rollback(Some(missing.clone()), None).is_none());
+        assert_eq!(select_rollback(None, Some(good)).unwrap().tag, "good");
+        let _ = fs::remove_file(real_path);
+    }
+
+    #[test]
+    fn atomic_replace_overwrites_existing_target() {
+        let directory = std::env::temp_dir().join("ex1-atomic-test");
+        let _ = fs::create_dir_all(&directory);
+        let temporary = directory.join("state.tmp");
+        let target = directory.join("state.json");
+        fs::write(&temporary, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        atomic_replace(&temporary, &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(!temporary.exists());
+        let _ = fs::remove_dir_all(directory);
     }
 }

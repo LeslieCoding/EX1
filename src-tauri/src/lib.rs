@@ -99,9 +99,16 @@ pub fn run() {
             tauri::async_runtime::block_on(async move {
                 let mut state = startup_state.lock().await;
                 if state.persisted.proxy_enabled {
-                    if let Err(error) = state.restart() {
-                        logging::error(&format!("启动代理失败：{error:#}"));
-                        state.last_error = Some(format!("{error:#}"));
+                    match commands::restart_with_pending_recovery(&mut state) {
+                        Ok(Some(message)) => {
+                            logging::info(&message);
+                            state.last_error = Some(message);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            logging::error(&format!("启动代理失败：{error:#}"));
+                            state.last_error = Some(format!("{error:#}"));
+                        }
                     }
                 }
             });
@@ -130,6 +137,7 @@ pub fn run() {
             commands::set_auto_select,
             commands::set_core_preference,
             commands::set_selection_strategy,
+            commands::set_core_activation_policy,
             commands::set_proxy_enabled,
             commands::set_auto_start,
             commands::set_silent_start,
@@ -141,6 +149,10 @@ pub fn run() {
             commands::install_update,
             commands::check_core_update,
             commands::refresh_best_node,
+            commands::start_refresh_best_node,
+            commands::cancel_refresh,
+            commands::cancel_core_update,
+            commands::export_diagnostics,
         ])
         .run(tauri::generate_context!())
         .expect("error while running EX1");

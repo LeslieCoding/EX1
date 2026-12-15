@@ -1701,3 +1701,9 @@ p {
   color: var(--ink);
   overflow-wrap: anywhere;
 }
+
+.diagnostics-actions {
+  margin-top: 12px;
+  display: flex;
+  justify-content: flex-end;
+}

@@ -12,6 +12,46 @@ use tokio::task::JoinSet;
 use url::Url;
 
 const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SUBSCRIPTION_NODES: usize = 2000;
+const MAX_SUBSCRIPTION_LINES: usize = 20000;
+const MAX_YAML_DEPTH: usize = 64;
+
+fn validate_shape(text: &str) -> Result<()> {
+    let line_count = text.lines().count();
+    if line_count > MAX_SUBSCRIPTION_LINES {
+        return Err(anyhow!("订阅内容行数超过上限（{line_count} 行）"));
+    }
+    let mut depth = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        depth = depth.max(line.len() - trimmed.len());
+        if depth > MAX_YAML_DEPTH * 2 {
+            return Err(anyhow!("订阅 YAML 嵌套层级过深，已拒绝解析"));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_nodes(nodes: Vec<Node>) -> Vec<Node> {
+    let mut used = std::collections::HashSet::new();
+    let mut output = Vec::with_capacity(nodes.len());
+    for mut node in nodes {
+        let base = node.name.clone();
+        if !used.insert(node.name.clone()) {
+            let mut index = 2usize;
+            loop {
+                let candidate = format!("{base} ({index})");
+                if used.insert(candidate.clone()) {
+                    node.name = candidate;
+                    break;
+                }
+                index += 1;
+            }
+        }
+        output.push(node);
+    }
+    output
+}
 
 async fn fetch_once(url: &str, proxy_url: Option<String>) -> Result<Vec<Node>> {
     let mut builder = reqwest::Client::builder()
@@ -29,6 +69,9 @@ async fn fetch_once(url: &str, proxy_url: Option<String>) -> Result<Vec<Node>> {
         .context("下载订阅失败")?
         .error_for_status()
         .context("订阅服务器返回错误")?;
+    if response.status() == reqwest::StatusCode::NO_CONTENT {
+        return Err(anyhow!("订阅服务器返回空响应（HTTP 204），已保留现有节点"));
+    }
     if let Some(length) = response.content_length()
         && length > MAX_SUBSCRIPTION_BYTES as u64
     {
@@ -90,6 +133,7 @@ pub async fn fetch_nodes(url: &str) -> Result<Vec<Node>> {
 }
 
 pub fn parse_subscription(text: &str) -> Result<Vec<Node>> {
+    validate_shape(text)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(anyhow!(
@@ -102,12 +146,22 @@ pub fn parse_subscription(text: &str) -> Result<Vec<Node>> {
     if let Ok(config) = serde_yaml_ng::from_str::<Value>(text)
         && let Some(proxies) = config.get("proxies").and_then(Value::as_sequence)
     {
+        if proxies.len() > MAX_SUBSCRIPTION_NODES {
+            return Err(anyhow!(
+                "订阅节点数量超过上限（{} > {}）",
+                proxies.len(),
+                MAX_SUBSCRIPTION_NODES
+            ));
+        }
         let nodes = proxies
             .iter()
             .filter_map(parse_yaml_node)
             .collect::<Vec<_>>();
         if !nodes.is_empty() {
-            return Ok(nodes);
+            return Ok(normalize_nodes(nodes));
+        }
+        if proxies.is_empty() {
+            return Err(anyhow!("订阅内容合法但节点为空（proxies 没有条目），已保留现有节点"));
         }
     }
 
@@ -119,10 +173,13 @@ pub fn parse_subscription(text: &str) -> Result<Vec<Node>> {
         .lines()
         .filter_map(|line| parse_proxy_link(line.trim()).ok())
         .collect::<Vec<_>>();
+    if nodes.len() > MAX_SUBSCRIPTION_NODES {
+        return Err(anyhow!("订阅节点数量超过上限（{}）", nodes.len()));
+    }
     if nodes.is_empty() {
         return Err(anyhow!("订阅中没有支持的 VLESS / VMess / Hysteria2 节点"));
     }
-    Ok(nodes)
+    Ok(normalize_nodes(nodes))
 }
 
 fn parse_yaml_node(value: &Value) -> Option<Node> {
@@ -430,5 +487,22 @@ proxies:
         assert_eq!(nodes[0].host, "www.bing.com");
         assert_eq!(nodes[0].alpn.len(), 2);
         assert!(nodes[0].insecure);
+    }
+
+    #[test]
+    fn duplicate_names_are_renamed_and_empty_proxy_list_is_distinct() {
+        let yaml = r#"
+proxies:
+  - { name: "HK", type: vless, server: a.example.com, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true }
+  - { name: "HK", type: vless, server: b.example.com, port: 443, uuid: 22222222-2222-2222-2222-222222222222, tls: true }
+"#;
+        let nodes = parse_subscription(yaml).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "HK");
+        assert_eq!(nodes[1].name, "HK (2)");
+        let empty = parse_subscription("proxies: []").unwrap_err().to_string();
+        assert!(empty.contains("proxies"));
+        let deep = format!("proxies: {}", "[".repeat(200));
+        assert!(parse_subscription(&deep).is_err());
     }
 }

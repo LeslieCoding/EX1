@@ -20,6 +20,8 @@ pub struct UpdateInfo {
     pub notes: String,
     pub url: String,
     pub available: bool,
+    #[serde(default)]
+    pub sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -35,6 +37,10 @@ struct Release {
 struct Asset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: String,
+    #[serde(default)]
+    size: u64,
 }
 
 fn feed_url() -> String {
@@ -107,12 +113,19 @@ pub async fn check() -> Result<UpdateInfo> {
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
-    let url = release
+    let asset = release
         .assets
         .iter()
-        .find(|asset| asset.name.to_lowercase().ends_with(".exe"))
+        .find(|asset| asset.name.to_lowercase().ends_with(".exe"));
+    let url = asset
         .map(|asset| asset.browser_download_url.clone())
         .unwrap_or_default();
+    let mut sha256 = asset
+        .map(|asset| asset.digest.trim().trim_start_matches("sha256:").to_owned())
+        .unwrap_or_default();
+    if sha256.is_empty() && !url.is_empty() {
+        sha256 = lookup_official_digest(asset.map(|item| item.name.as_str()).unwrap_or_default()).await;
+    }
     let available = !url.is_empty() && is_newer(&latest, CURRENT_VERSION);
     crate::logging::info(&format!(
         "更新检查：当前 {CURRENT_VERSION}，最新 {latest}，可用={available}"
@@ -123,31 +136,101 @@ pub async fn check() -> Result<UpdateInfo> {
         notes: release.body.chars().take(800).collect(),
         url,
         available,
+        sha256,
     })
 }
 
-pub async fn download(url: &str) -> Result<PathBuf> {
+async fn lookup_official_digest(asset_name: &str) -> String {
+    if asset_name.is_empty() {
+        return String::new();
+    }
+    for base in [
+        "https://api.github.com",
+        "https://gh-proxy.com/https://api.github.com",
+        "https://ghfast.top/https://api.github.com",
+    ] {
+        let Ok(client) = http_client(12, false) else {
+            continue;
+        };
+        let Ok(response) = client
+            .get(format!("{base}/repos/LeslieCoding/EX1/releases/latest"))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(release) = response.json::<Release>().await else {
+            continue;
+        };
+        if let Some(asset) = release
+            .assets
+            .iter()
+            .find(|asset| asset.name.eq_ignore_ascii_case(asset_name))
+            && !asset.digest.is_empty()
+        {
+            return asset.digest.trim().trim_start_matches("sha256:").to_owned();
+        }
+    }
+    String::new()
+}
+
+pub async fn download(url: &str, expected_sha256: &str, expected_size: u64) -> Result<PathBuf> {
     if url.is_empty() {
         bail!("更新包地址为空");
     }
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        bail!("更新包地址协议无效");
+    }
     let client = http_client(600, true)?;
-    let bytes = client
+    let mut response = client
         .get(url)
         .send()
         .await
         .context("下载更新包失败")?
         .error_for_status()
-        .context("下载更新包失败")?
-        .bytes()
-        .await
-        .context("读取更新包失败")?;
+        .context("下载更新包失败")?;
+    if let Some(length) = response.content_length()
+        && length > 200 * 1024 * 1024
+    {
+        bail!("更新包超过大小上限：{length} 字节");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("读取更新包失败")? {
+        if bytes.len().saturating_add(chunk.len()) > 200 * 1024 * 1024 {
+            bail!("更新包超过 200 MB 上限，已停止下载");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     if bytes.len() < 1_000_000 {
         bail!("更新包大小异常：{} 字节", bytes.len());
+    }
+    if expected_size > 0 && bytes.len() as u64 != expected_size {
+        bail!(
+            "更新包大小与发布清单不一致：{} / {}",
+            bytes.len(),
+            expected_size
+        );
+    }
+    let digest: String = {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(&bytes);
+        hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    if expected_sha256.is_empty() {
+        crate::logging::error("更新源未提供 SHA-256 摘要，已拒绝自动安装未校验的更新包");
+        bail!("更新清单缺少 SHA-256 摘要，无法验证更新包完整性");
+    }
+    if !digest.eq_ignore_ascii_case(expected_sha256) {
+        bail!("更新包 SHA-256 校验失败");
     }
     let path = std::env::temp_dir().join("EX1-update-setup.exe");
     fs::write(&path, &bytes)?;
     crate::logging::info(&format!(
-        "更新包已下载：{}（{} 字节）",
+        "更新包已下载并校验：{}（{} 字节，SHA-256 {digest}）",
         path.to_string_lossy(),
         bytes.len()
     ));

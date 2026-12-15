@@ -9,7 +9,10 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::OnceLock,
+    sync::{
+        Arc, OnceLock,
+        atomic::AtomicBool,
+    },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, path::BaseDirectory};
@@ -90,9 +93,15 @@ pub struct RuntimeState {
     pub last_error: Option<String>,
     pub update: Option<crate::update::UpdateInfo>,
     pub refreshing: bool,
+    pub refresh_progress: Option<crate::models::RefreshProgress>,
+    pub refresh_cancel: Arc<AtomicBool>,
+    pub pending_core_activation: Vec<String>,
     pub generation: u64,
+    pub subscription_revision: u64,
     child: Option<Child>,
     pub switch_decider: crate::quality::SwitchDecider,
+    pub connection_state: Option<String>,
+    pub connection_since: Option<i64>,
     pub connection_reason: Option<String>,
     pub last_switch_reason: Option<String>,
     pub last_check_at: Option<i64>,
@@ -130,9 +139,15 @@ impl RuntimeState {
             last_error: None,
             update: None,
             refreshing: false,
+            refresh_progress: None,
+            refresh_cancel: Arc::new(AtomicBool::new(false)),
+            pending_core_activation: Vec::new(),
             generation: 0,
+            subscription_revision: 0,
             child: None,
             switch_decider: crate::quality::SwitchDecider::default(),
+            connection_state: Some("disconnected".into()),
+            connection_since: None,
             connection_reason: None,
             last_switch_reason: None,
             last_check_at: None,
@@ -143,6 +158,10 @@ impl RuntimeState {
 
     pub fn bump_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn bump_subscription_revision(&mut self) {
+        self.subscription_revision = self.subscription_revision.wrapping_add(1);
     }
 
     pub fn save(&self) -> Result<()> {
@@ -167,6 +186,7 @@ impl RuntimeState {
         let status = crate::system_proxy::status();
         public.system_proxy_enabled = status.enabled;
         public.system_proxy_address = status.address;
+        public.refresh_progress = self.refresh_progress.clone();
         let now = crate::quality::now_ms();
         let namespace = self
             .persisted
@@ -193,12 +213,23 @@ impl RuntimeState {
             recovery_attempts: self.recovery_attempts,
             current_node_id: current_id.clone(),
             strategy: self.persisted.selection_strategy,
-            quality: current_id.and_then(|id| {
+            quality: current_id.as_ref().and_then(|id| {
                 self.persisted
                     .quality
-                    .get(&id)
+                    .get(id)
                     .map(|samples| samples.score(now))
             }),
+            latency_trend: current_id
+                .as_ref()
+                .and_then(|id| self.persisted.quality.get(id))
+                .map(|samples| samples.latency_trend(8))
+                .unwrap_or_default(),
+            connection_since: self.connection_since,
+            core_cpu_seconds: None,
+            core_rss_bytes: None,
+            core_throughput_mbps: None,
+            active_transfer: false,
+            subscription_revision: self.subscription_revision,
         };
         public
     }

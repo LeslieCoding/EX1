@@ -115,12 +115,13 @@
                     <svg class="icon"><use href="#i-spark"></use></svg>
                     选优策略
                   </label>
-                  <p>最低延迟 / 稳定优先 / 综合质量（稳定性、成功率、延迟、吞吐、抖动）</p>
+                  <p>最低延迟 / 稳定优先 / 综合质量 / 自适应（稳定性、成功率、延迟、吞吐、抖动）</p>
                 </div>
                 <select id="strategy-select" class="interval-select core-select" disabled>
                   <option value="latency" selected>最低延迟</option>
                   <option value="stable">稳定优先</option>
                   <option value="quality">综合质量</option>
+                  <option value="adaptive">自适应</option>
                 </select>
               </div>
 
@@ -177,6 +178,17 @@
                     <option value="60">每 60 分钟</option>
                     <option value="120">每 120 分钟</option>
                     <option value="360">每 360 分钟</option>
+                  </select>
+                </div>
+                <div class="auto-select-row">
+                  <div class="auto-select-copy">
+                    <label for="activation-policy-select"><svg class="icon"><use href="#i-spark"></use></svg>核心更新激活</label>
+                    <p>立即 / 空闲（无活跃传输）/ 手动点击核心更新时激活</p>
+                  </div>
+                  <select id="activation-policy-select" class="interval-select core-select" disabled>
+                    <option value="immediate" selected>立即</option>
+                    <option value="idle">空闲</option>
+                    <option value="manual">手动</option>
                   </select>
                 </div>
                 <div class="auto-select-row">
@@ -266,6 +278,14 @@
                 <div><span>抖动 / 吞吐</span><strong id="diag-jitter">未知</strong></div>
                 <div><span>连续失败 / 自愈</span><strong id="diag-failures">—</strong></div>
                 <div><span>最近检查</span><strong id="diag-checked">—</strong></div>
+                <div><span>延迟趋势（最近 8 次）</span><strong id="diag-trend">未知</strong></div>
+                <div><span>当前连接时长</span><strong id="diag-duration">未知</strong></div>
+                <div><span>核心 CPU / RSS</span><strong id="diag-resource">未知</strong></div>
+                <div><span>核心实际吞吐 / 传输</span><strong id="diag-throughput">未知</strong></div>
+                <div><span>订阅版本</span><strong id="diag-revision">—</strong></div>
+              </div>
+              <div class="diagnostics-actions">
+                <button id="diag-export" class="button secondary" type="button" disabled>导出脱敏诊断</button>
               </div>
             </details>
           </section>

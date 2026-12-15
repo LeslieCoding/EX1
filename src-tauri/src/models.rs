@@ -25,6 +25,15 @@ pub enum CorePreference {
     Mihomo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CoreActivationPolicy {
+    #[default]
+    Immediate,
+    Idle,
+    Manual,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CoreKind {
@@ -136,6 +145,8 @@ pub struct PersistedState {
     pub selection_strategy: crate::quality::SelectionStrategy,
     #[serde(default)]
     pub quality: std::collections::BTreeMap<String, crate::quality::NodeQuality>,
+    #[serde(default)]
+    pub core_activation_policy: CoreActivationPolicy,
 }
 
 impl PersistedState {
@@ -177,6 +188,7 @@ impl Default for PersistedState {
             core_preference: CorePreference::Auto,
             selection_strategy: crate::quality::SelectionStrategy::Latency,
             quality: std::collections::BTreeMap::new(),
+            core_activation_policy: CoreActivationPolicy::Immediate,
         }
     }
 }
@@ -192,6 +204,19 @@ pub struct DiagnosticsSnapshot {
     pub current_node_id: Option<String>,
     pub strategy: crate::quality::SelectionStrategy,
     pub quality: Option<crate::quality::QualityScore>,
+    pub latency_trend: Vec<u32>,
+    pub connection_since: Option<i64>,
+    pub core_cpu_seconds: Option<f64>,
+    pub core_rss_bytes: Option<u64>,
+    pub core_throughput_mbps: Option<f64>,
+    pub active_transfer: bool,
+    pub subscription_revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct RefreshProgress {
+    pub completed: usize,
+    pub total: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -211,11 +236,13 @@ pub struct PublicState {
     pub auto_update: bool,
     pub core_preference: CorePreference,
     pub selection_strategy: crate::quality::SelectionStrategy,
+    pub core_activation_policy: CoreActivationPolicy,
     pub diagnostics: DiagnosticsSnapshot,
     pub active_core: Option<CoreKind>,
     pub update: Option<crate::update::UpdateInfo>,
     pub running: bool,
     pub refreshing: bool,
+    pub refresh_progress: Option<RefreshProgress>,
     pub xray_core_version: String,
     pub mihomo_core_version: String,
     pub last_error: Option<String>,
@@ -248,6 +275,7 @@ impl PublicState {
             auto_update: persisted.auto_update,
             core_preference: persisted.core_preference,
             selection_strategy: persisted.selection_strategy,
+            core_activation_policy: persisted.core_activation_policy,
             diagnostics: DiagnosticsSnapshot {
                 strategy: persisted.selection_strategy,
                 ..DiagnosticsSnapshot::default()
@@ -256,6 +284,7 @@ impl PublicState {
             update,
             running,
             refreshing: false,
+            refresh_progress: None,
             xray_core_version: crate::core_update::xray_version(),
             mihomo_core_version: crate::core_update::mihomo_version(),
             last_error,

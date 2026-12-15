@@ -93,6 +93,20 @@ fn looks_like_ex1_address(server: &str) -> bool {
     server.starts_with("127.0.0.1:") || server.starts_with("localhost:")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnershipAction {
+    Restore,
+    LeaveExternal,
+}
+
+pub fn ownership_action(current_enabled: u32, current_server: &str, address: &str) -> OwnershipAction {
+    if current_enabled == 1 && current_server == address {
+        OwnershipAction::Restore
+    } else {
+        OwnershipAction::LeaveExternal
+    }
+}
+
 pub fn enable(port: u16) -> Result<()> {
     let key = internet_settings();
     let address = ex1_address(port);
@@ -161,12 +175,15 @@ pub fn suspend(port: u16) -> Result<()> {
 pub fn disable(port: u16) -> Result<()> {
     let key = internet_settings();
     let address = ex1_address(port);
-    if key.get_value::<u32, _>("ProxyEnable").unwrap_or(0) != 1
-        || key
-            .get_value::<String, _>("ProxyServer")
-            .unwrap_or_default()
-            != address
-    {
+    let current_enabled = key.get_value::<u32, _>("ProxyEnable").unwrap_or(0);
+    let current_server: String = key.get_value("ProxyServer").unwrap_or_default();
+    if ownership_action(current_enabled, &current_server, &address) == OwnershipAction::LeaveExternal {
+        if let Some(cell) = SNAPSHOT.get()
+            && let Ok(mut guard) = cell.lock()
+        {
+            *guard = None;
+        }
+        let _ = fs::remove_file(recovery_file());
         return Ok(());
     }
     let snapshot = SNAPSHOT
@@ -191,12 +208,28 @@ pub fn disable(port: u16) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ex1_address, looks_like_ex1_address};
+    use super::{OwnershipAction, ex1_address, looks_like_ex1_address, ownership_action};
 
     #[test]
     fn ex1_address_follows_configured_port() {
         assert_eq!(ex1_address(10808), "127.0.0.1:10808");
         assert_eq!(ex1_address(10888), "127.0.0.1:10888");
+    }
+
+    #[test]
+    fn external_proxy_changes_are_not_overwritten() {
+        assert_eq!(
+            ownership_action(1, "127.0.0.1:10808", "127.0.0.1:10808"),
+            OwnershipAction::Restore
+        );
+        assert_eq!(
+            ownership_action(1, "10.0.0.2:8080", "127.0.0.1:10808"),
+            OwnershipAction::LeaveExternal
+        );
+        assert_eq!(
+            ownership_action(0, "127.0.0.1:10808", "127.0.0.1:10808"),
+            OwnershipAction::LeaveExternal
+        );
     }
 
     #[test]

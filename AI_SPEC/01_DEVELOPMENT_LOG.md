@@ -1,5 +1,16 @@
 # EX1 开发与验收记录
 
+## v0.4.13 完整实施包补齐：生命周期/安全/更新事务/低功耗诊断
+
+- 选优策略：新增「自适应」（历史置信度≥0.4 使用综合质量，否则回退最低延迟），活跃传输检测（核心进程 IO 实际计数器吞吐 ≥0.2Mbps）时延后非紧急自动切换、手动立即选优与故障切换不受限；`NodeQuality::latency_trend` 提供最近 8 次延迟趋势。
+- 生命周期与协调：`RuntimeState` 增加连接状态机（disconnected/connecting/connected/degraded/recovering/stopping/error）、连接起始时间、订阅 revision、刷新取消标志、刷新进度、待激活核心列表；所有订阅新增/删除/切换/更新递增 `subscription_revision`，订阅请求捕获 revision，过期结果直接忽略；订阅更新按稳定节点 ID 迁移重命名后的当前选择；重启先生成候选并经本地代理真实请求授权测试端点验证（物理网络不可用时跳过，测试站失败或连通失败回滚旧核心）。
+- 立即选优：新增后台启动命令 `start_refresh_best_node`、取消 `cancel_refresh` 与阶段进度（0-3），前端按钮显示取消与真实进度，取消后不提交结果；旧 generation/revision 结果仍被拒绝。手动断开与看门狗自愈竞态增加恢复后复查，断线后不再重启核心。
+- 更新可靠性：核心更新下载增加 300MB 上限、磁盘剩余空间检查、30s 连接/60s 读取超时与取消命令 `cancel_core_update`；断点续传保存来源与 ETag，发送 If-Range，校验 Content-Range 起点/终点/总长度与镜像 ETag 一致性；坏摘要/损坏分片删除隔离；staging/校验后原子替换；状态增加 pending/last-known-good，`mark_healthy` 仅在重启通过连通验证后调用，`rollback_updated` 优先 previous 再回退 last-known-good；`prune_versions` 保护 current/previous/last-good；`sync_bundled_mihomo_update` 仅在当前 Mihomo 已验证健康时同步并保留 `mihomo.exe.bundled` 备份；启动与开启代理时自动恢复 pending 激活失败回滚；激活策略支持立即/空闲/手动。
+- 安全与配置：Tauri CSP 启用（default-src 'self' + ipc 连接 + 内联样式）；应用更新下载限制 200MB、校验大小与 SHA-256（优先官方 GitHub Release digest 交叉核对，清单缺少摘要时拒绝安装）；配置文件限制为当前用户 ACL（Windows icacls / Unix 0600）；日志脱敏扩展代理链接与 UUID，5MB 轮转、14 天/120 文件清理；Windows 系统代理外部接管时不再覆盖并清理自身快照；Windows 诊断新增核心 CPU/RSS/真实 IO 吞吐/活跃传输/连接时长/延迟趋势/订阅版本及脱敏导出 `export_diagnostics`；隐藏窗口暂停渲染、激活回复后补渲染。
+- 订阅：8MB、20000 行、YAML 深度、2000 节点上限；HTTP 204 空响应、空 proxies、网页响应分别报错；重名节点重命名保留；重复/异常格式拒绝覆盖旧数据。
+- 验证：`cargo test --offline` 61/61 通过（另 1 项真实核心冒烟 ignored），覆盖稳定 ID/缺失归一化/自适应/延迟趋势/活跃传输延后/切换阈值、Content-Range/ETag/来源一致性/符号链接拒绝/摘要与原子替换/回滚选择、订阅重名与限制、系统代理外部接管、日志脱敏、端口占用、代理探测 2xx、generation/revision 过期与节点选择迁移、可取消刷新与恢复退避上限。`pnpm web:build`、`pnpm tauri build` 通过。最终 NSIS 静默安装 0.4.13，进程版本 0.4.13；WebView2 CDP 实测 CSP 下页面正常加载，策略选项 latency/stable/quality/adaptive、激活策略 idle/immediate、诊断趋势/连接时长/核心 CPU RSS/吞吐/订阅版本显示正常，脱敏诊断导出成功，代理请求 HTTP 204。未完成/未验证：168 小时长稳与资源/锁屏回归、真实断网/核心崩溃/核心更新启动失败故障注入、Windows 休眠唤醒实机回归、Linux 构建（仅同步编译字段）。
+- 安装包：`D:\Leslie\Desktop\EX1_v0.4.13_x64-setup.exe`，50,033,909 字节，SHA256 `f0b6b266d0d938a9c2c385ad98ccc3136086204b3f476cc3cb68fe1989db49ec`。未推送、未发布。
+
 ## v0.4.12 P1 综合质量选优与 P2 诊断面板/分层自愈
 
 - 新增 `quality` 模块：稳定节点 ID（SHA-256(订阅命名空间+协议+server+port+uuid/host/path/指纹+tls，取前 8 字节，不含显示名和明文凭据）；质量样本最多保留 40 条、按 24 小时半衰期衰减、保留 7 天；综合评分权重为稳定性 30%、成功率 25%、延迟 20%、吞吐 15%、抖动 10%，缺失指标重新归一化，样本不足时降低置信度；选优支持「最低延迟 / 稳定优先 / 综合质量」三策略，缺失历史时回退最低延迟。

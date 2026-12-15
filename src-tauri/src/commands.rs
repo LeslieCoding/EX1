@@ -51,6 +51,10 @@ async fn finish_with_refreshing(
     }
     if clear_refreshing {
         state.refreshing = false;
+        state.refresh_progress = None;
+        state
+            .refresh_cancel
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
     if let Err(error) = state.save() {
         crate::logging::error(&format!("保存配置失败：{error:#}"));
@@ -139,6 +143,48 @@ fn repair_current_node(state: &mut RuntimeState) {
     state.persisted.current_node = default;
 }
 
+fn find_migrated_node_name(
+    subscription_id: &str,
+    nodes: &[Node],
+    previous: &Node,
+) -> Option<String> {
+    let previous_id = quality::stable_node_id(subscription_id, previous);
+    let matches: Vec<String> = nodes
+        .iter()
+        .filter(|node| crate::models::is_auto_selectable_node(node))
+        .filter(|node| quality::stable_node_id(subscription_id, node) == previous_id)
+        .map(|node| node.name.clone())
+        .collect();
+    (matches.len() == 1).then(|| matches[0].clone())
+}
+
+fn migrate_selected_node(
+    state: &mut RuntimeState,
+    subscription_id: &str,
+    previous_node: Option<&Node>,
+) -> bool {
+    if has_valid_current_node(state) {
+        return false;
+    }
+    let Some(previous) = previous_node else {
+        return false;
+    };
+    let migrated = state
+        .persisted
+        .subscriptions
+        .iter()
+        .find(|item| item.id == subscription_id)
+        .and_then(|subscription| {
+            find_migrated_node_name(subscription_id, &subscription.nodes, previous)
+        });
+    if let Some(name) = migrated {
+        crate::logging::info("当前节点显示名变化，已按稳定节点 ID 迁移选择");
+        state.persisted.current_node = Some(name);
+        return true;
+    }
+    false
+}
+
 #[tauri::command]
 pub async fn get_state(shared: tauri::State<'_, Shared>) -> Result<PublicState, String> {
     Ok(shared.lock().await.public())
@@ -180,6 +226,7 @@ pub async fn add_subscription(
                 .and_then(crate::models::default_node_name);
         }
         state.bump_generation();
+        state.bump_subscription_revision();
         Ok(())
     }
     .await;
@@ -195,6 +242,7 @@ pub async fn delete_subscription(
         let mut state = shared.lock().await;
         state.persisted.subscriptions.retain(|item| item.id != id);
         state.bump_generation();
+        state.bump_subscription_revision();
         if state.persisted.current_subscription.as_deref() == Some(id.as_str()) {
             state.persisted.current_subscription = state
                 .persisted
@@ -232,6 +280,7 @@ pub async fn select_subscription(
         state.persisted.current_subscription = Some(id);
         state.persisted.current_node = first_node;
         state.bump_generation();
+        state.bump_subscription_revision();
         if state.persisted.proxy_enabled {
             state.restart()?;
         }
@@ -254,18 +303,25 @@ async fn update_subscription_impl(id: &str, shared: &Shared) -> Result<PublicSta
         .clone();
     let _update_guard = update_lock.lock().await;
     let result = async {
-        let url = {
+        let (url, revision) = {
             let state = shared.lock().await;
-            state
-                .persisted
-                .subscriptions
-                .iter()
-                .find(|item| item.id == id)
-                .map(|item| item.url.clone())
-                .ok_or_else(|| anyhow!("订阅不存在"))?
+            (
+                state
+                    .persisted
+                    .subscriptions
+                    .iter()
+                    .find(|item| item.id == id)
+                    .map(|item| item.url.clone())
+                    .ok_or_else(|| anyhow!("订阅不存在"))?,
+                state.subscription_revision,
+            )
         };
         let nodes = fetch_nodes(&url).await?;
         let mut state = shared.lock().await;
+        if state.subscription_revision != revision {
+            crate::logging::info("忽略已过期的订阅更新结果：订阅列表或活动订阅已变化");
+            return Ok(());
+        }
         let previous_node = state.current_node().ok();
         let is_current = state.persisted.current_subscription.as_deref() == Some(id);
         {
@@ -278,8 +334,11 @@ async fn update_subscription_impl(id: &str, shared: &Shared) -> Result<PublicSta
             subscription.nodes = nodes;
         }
         state.bump_generation();
+        state.bump_subscription_revision();
         if is_current {
-            repair_current_node(&mut state);
+            if !migrate_selected_node(&mut state, id, previous_node.as_ref()) {
+                repair_current_node(&mut state);
+            }
             let node_changed =
                 node_changed_after_refresh(&previous_node, state.current_node().ok());
             if node_changed && (state.running || state.persisted.proxy_enabled) {
@@ -331,21 +390,29 @@ async fn update_all_subscriptions_impl_with_policy(
     let mut restart_after_refresh = false;
     let mut recovery_required = false;
     let result = async {
-        let items = {
+        let (items, revision) = {
             let state = shared.lock().await;
-            state
-                .persisted
-                .subscriptions
-                .iter()
-                .map(|item| (item.id.clone(), item.url.clone()))
-                .collect::<Vec<_>>()
+            (
+                state
+                    .persisted
+                    .subscriptions
+                    .iter()
+                    .map(|item| (item.id.clone(), item.url.clone()))
+                    .collect::<Vec<_>>(),
+                state.subscription_revision,
+            )
         };
         let results = fetch_many(items).await;
         let mut errors = Vec::new();
         {
             let mut state = shared.lock().await;
+            if state.subscription_revision != revision {
+                crate::logging::info("忽略已过期的批量订阅更新结果：订阅列表或活动订阅已变化");
+                return Ok(());
+            }
             let current_was_valid = has_valid_current_node(&state);
             let previous_node = state.current_node().ok();
+            let current_subscription = state.persisted.current_subscription.clone();
             let mut any_updated = false;
             for (id, result) in results {
                 match result {
@@ -374,8 +441,14 @@ async fn update_all_subscriptions_impl_with_policy(
             }
             if any_updated {
                 state.bump_generation();
+                state.bump_subscription_revision();
             }
-            repair_current_node(&mut state);
+            let migrated = current_subscription
+                .as_deref()
+                .is_some_and(|id| migrate_selected_node(&mut state, id, previous_node.as_ref()));
+            if !migrated {
+                repair_current_node(&mut state);
+            }
             let node_changed =
                 node_changed_after_refresh(&previous_node, state.current_node().ok());
             recovery_required = !current_was_valid || node_changed;
@@ -550,7 +623,105 @@ fn strategy_label(strategy: SelectionStrategy) -> &'static str {
         SelectionStrategy::Latency => "最低延迟",
         SelectionStrategy::Stable => "稳定优先",
         SelectionStrategy::Quality => "综合质量",
+        SelectionStrategy::Adaptive => "自适应",
     }
+}
+
+#[tauri::command]
+pub async fn set_core_activation_policy(
+    policy: crate::models::CoreActivationPolicy,
+    shared: tauri::State<'_, Shared>,
+) -> Result<PublicState, String> {
+    let result = async {
+        let mut state = shared.lock().await;
+        state.persisted.core_activation_policy = policy;
+        crate::logging::info(&format!("核心更新激活策略已设为 {policy:?}"));
+        Ok(())
+    }
+    .await;
+    finish(&shared, result).await
+}
+
+pub(crate) fn restart_with_pending_recovery(
+    state: &mut RuntimeState,
+) -> Result<Option<String>> {
+    let pending = crate::core_update::pending_cores();
+    match state.restart() {
+        Ok(()) => {
+            if !pending.is_empty() {
+                crate::core_update::mark_healthy(&pending);
+            }
+            Ok(None)
+        }
+        Err(error) if !pending.is_empty() => {
+            crate::logging::error(&format!("新核心启动失败，尝试回滚待激活核心：{error:#}"));
+            let rolled = crate::core_update::rollback_updated(&pending);
+            if rolled.is_empty() {
+                return Err(error);
+            }
+            state
+                .restart()
+                .map_err(|rollback| anyhow!("新核心启动失败且回滚后仍无法启动：{rollback:#}"))?;
+            Ok(Some(format!(
+                "新核心启动失败，已回滚到 {}：{error:#}",
+                rolled.join("、")
+            )))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[tauri::command]
+pub async fn cancel_refresh(shared: tauri::State<'_, Shared>) -> Result<PublicState, String> {
+    let mut state = shared.lock().await;
+    if state.refreshing {
+        state
+            .refresh_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        state.last_switch_reason = Some("用户取消了本轮选优".into());
+        crate::logging::info("用户取消本轮节点选优");
+    }
+    Ok(state.public())
+}
+
+#[tauri::command]
+pub async fn cancel_core_update() -> Result<serde_json::Value, String> {
+    crate::core_update::request_cancel();
+    crate::logging::info("用户请求取消核心更新");
+    Ok(serde_json::json!({ "cancelled": true }))
+}
+
+#[tauri::command]
+pub async fn export_diagnostics(
+    shared: tauri::State<'_, Shared>,
+) -> Result<serde_json::Value, String> {
+    let state = shared.lock().await;
+    let public = state.public();
+    let payload = serde_json::json!({
+        "app": "EX1",
+        "version": env!("CARGO_PKG_VERSION"),
+        "exported_at": chrono::Local::now().to_rfc3339(),
+        "selection_strategy": public.selection_strategy,
+        "diagnostics": public.diagnostics,
+        "subscription_count": public.subscriptions.len(),
+        "node_count": public.subscriptions.iter().map(|item| item.nodes.len()).sum::<usize>(),
+        "proxy_port": public.proxy_port,
+        "tun_enabled": public.tun_enabled,
+        "active_core": public.active_core,
+        "xray_core_version": public.xray_core_version,
+        "mihomo_core_version": public.mihomo_core_version,
+    });
+    let directory = crate::paths::config_dir();
+    std::fs::create_dir_all(&directory).map_err(|error| format!("创建诊断目录失败：{error}"))?;
+    let path = directory.join(format!(
+        "diagnostics-{}.json",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    let text = serde_json::to_string_pretty(&payload).map_err(|error| error.to_string())?;
+    std::fs::write(&path, crate::logging::redact_urls(&text))
+        .map_err(|error| format!("写入诊断文件失败：{error}"))?;
+    crate::paths::restrict_permissions(&path);
+    Ok(serde_json::json!({ "path": path.to_string_lossy() }))
 }
 
 #[tauri::command]
@@ -563,7 +734,9 @@ pub async fn set_proxy_enabled(
         let port = state.persisted.proxy_port;
         state.bump_generation();
         if enabled {
-            state.restart()?;
+            if let Some(message) = restart_with_pending_recovery(&mut state)? {
+                state.last_error = Some(message);
+            }
             if !state.persisted.tun_enabled
                 && let Err(error) = system_proxy::enable(port)
             {
@@ -750,6 +923,7 @@ pub async fn check_update(shared: tauri::State<'_, Shared>) -> Result<PublicStat
 
 async fn restart_after_core_update(shared: &Shared, updated: &[String]) -> Result<(), String> {
     let mut state = shared.lock().await;
+    let mut verified_restart = false;
     if state.running || state.persisted.proxy_enabled {
         if let Err(error) = state.restart() {
             let rolled_back = crate::core_update::rollback_updated(updated);
@@ -785,6 +959,12 @@ async fn restart_after_core_update(shared: &Shared, updated: &[String]) -> Resul
             crate::xray::emit_state(&public);
             return Err(message);
         }
+        verified_restart = true;
+    }
+    if verified_restart {
+        crate::core_update::mark_healthy(updated);
+    } else {
+        crate::logging::info("核心已更新但当前未运行，等待下次启动通过连通验证后再标记健康");
     }
     crate::logging::info(&format!("核心已更新并重载：{}", updated.join("、")));
     let public = state.public();
@@ -803,8 +983,17 @@ pub async fn check_core_update(
             crate::logging::error(&format!("手动核心更新失败：{message}"));
             message
         })?;
-    if !outcome.updated.is_empty() {
-        restart_after_core_update(&shared, &outcome.updated).await?;
+    let mut to_activate = outcome.updated.clone();
+    {
+        let mut state = shared.lock().await;
+        for item in state.pending_core_activation.drain(..) {
+            if !to_activate.contains(&item) {
+                to_activate.push(item);
+            }
+        }
+    }
+    if !to_activate.is_empty() {
+        restart_after_core_update(&shared, &to_activate).await?;
     } else {
         let public = shared.lock().await.public();
         crate::xray::emit_state(&public);
@@ -833,13 +1022,68 @@ pub fn spawn_core_update_checker(shared: Shared) {
             match crate::core_update::check_and_update().await {
                 Ok(outcome) => {
                     failures = 0;
-                    if !outcome.updated.is_empty()
-                        && let Err(error) =
-                            restart_after_core_update(&shared, &outcome.updated).await
-                    {
-                        crate::logging::error(&format!("自动核心更新重载失败：{error}"));
+                    if !outcome.updated.is_empty() {
+                        let (policy, transfer_active) = {
+                            let state = shared.lock().await;
+                            (state.persisted.core_activation_policy, state.is_transfer_active())
+                        };
+                        let activate_now = match policy {
+                            crate::models::CoreActivationPolicy::Immediate => true,
+                            crate::models::CoreActivationPolicy::Idle => !transfer_active,
+                            crate::models::CoreActivationPolicy::Manual => false,
+                        };
+                        if activate_now {
+                            if let Err(error) =
+                                restart_after_core_update(&shared, &outcome.updated).await
+                            {
+                                crate::logging::error(&format!("自动核心更新重载失败：{error}"));
+                            }
+                        } else {
+                            let mut state = shared.lock().await;
+                            state.pending_core_activation = outcome.updated.clone();
+                            crate::logging::info("核心更新已下载安装，按激活策略延后激活");
+                        }
                     }
-                    tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                    let (policy, pending, transfer_active) = {
+                        let state = shared.lock().await;
+                        (
+                            state.persisted.core_activation_policy,
+                            state.pending_core_activation.clone(),
+                            state.is_transfer_active(),
+                        )
+                    };
+                    if !pending.is_empty()
+                        && policy == crate::models::CoreActivationPolicy::Idle
+                        && !transfer_active
+                    {
+                        match restart_after_core_update(&shared, &pending).await {
+                            Ok(()) => {
+                                shared.lock().await.pending_core_activation.clear();
+                            }
+                            Err(error) => {
+                                crate::logging::error(&format!("空闲激活核心失败：{error}"));
+                            }
+                        }
+                    } else if !pending.is_empty()
+                        && policy == crate::models::CoreActivationPolicy::Immediate
+                    {
+                        match restart_after_core_update(&shared, &pending).await {
+                            Ok(()) => {
+                                shared.lock().await.pending_core_activation.clear();
+                            }
+                            Err(error) => {
+                                crate::logging::error(&format!("重试激活核心失败：{error}"));
+                            }
+                        }
+                    }
+                    let sleep_secs = if !pending.is_empty()
+                        && policy != crate::models::CoreActivationPolicy::Manual
+                    {
+                        5 * 60
+                    } else {
+                        6 * 60 * 60
+                    };
+                    tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
                 }
                 Err(error) => {
                     failures = failures.saturating_add(1);
@@ -862,15 +1106,17 @@ pub async fn install_update(
     app: tauri::AppHandle,
     shared: tauri::State<'_, Shared>,
 ) -> Result<PublicState, String> {
-    let (url, latest) = {
+    let (url, latest, sha256) = {
         let state = shared.lock().await;
         match state.update.as_ref() {
-            Some(info) if info.available => (info.url.clone(), info.latest.clone()),
+            Some(info) if info.available => {
+                (info.url.clone(), info.latest.clone(), info.sha256.clone())
+            }
             Some(_) => return Err("当前已经是最新版本".into()),
             None => return Err("请先检查更新".into()),
         }
     };
-    let setup = crate::update::download(&url)
+    let setup = crate::update::download(&url, &sha256, 0)
         .await
         .map_err(|error| format!("下载更新包失败：{error:#}"))?;
     crate::update::launch_installer(&setup, &latest)
@@ -909,7 +1155,8 @@ pub fn spawn_update_checker(shared: Shared) {
                     crate::xray::emit_state(&public);
                 }
                 if should_install && crate::update::mark_pending(&info.latest).is_ok() {
-                    if let Ok(setup) = crate::update::download(&info.url).await
+                    if let Ok(setup) =
+                        crate::update::download(&info.url, &info.sha256, 0).await
                         && crate::update::launch_installer(&setup, &info.latest).is_ok()
                     {
                         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -954,6 +1201,10 @@ async fn refresh_best_node_impl_with_restart(
     {
         let mut state = shared.lock().await;
         if !state.refreshing {
+            state
+                .refresh_cancel
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            state.refresh_progress = None;
             state.refreshing = true;
             let public = state.public();
             crate::xray::emit_state(&public);
@@ -992,6 +1243,15 @@ async fn refresh_best_node_impl_with_restart(
     }
 
     let candidate_count = candidates.len();
+    {
+        let mut state = shared.lock().await;
+        state.refresh_progress = Some(crate::models::RefreshProgress {
+            completed: 0,
+            total: candidate_count,
+        });
+        let public = state.public();
+        crate::xray::emit_state(&public);
+    }
     crate::logging::info(&format!(
         "开始自动选优：订阅={subscription_name}，候选节点={candidate_count}"
     ));
@@ -1011,8 +1271,21 @@ async fn refresh_best_node_impl_with_restart(
     let mut tasks = JoinSet::new();
     let mut measured_results: Vec<(Node, Option<u32>)> = Vec::new();
     let mut measured_count = 0;
+    let mut completed_count = 0usize;
     let mut logged_failures = 0;
+    let mut cancelled = false;
     while !pending.is_empty() || !tasks.is_empty() {
+        if shared
+            .lock()
+            .await
+            .refresh_cancel
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            cancelled = true;
+            tasks.abort_all();
+            pending.clear();
+            break;
+        }
         while tasks.len() < PROBE_CONCURRENCY && !pending.is_empty() {
             let (index, node) = pending.pop_front().expect("candidate exists");
             tasks.spawn(measure_node(
@@ -1024,6 +1297,7 @@ async fn refresh_best_node_impl_with_restart(
             ));
         }
         if let Some(result) = tasks.join_next().await {
+            completed_count += 1;
             match result {
                 Ok((name, Some(delay), _)) => {
                     measured_count += 1;
@@ -1045,12 +1319,32 @@ async fn refresh_best_node_impl_with_restart(
                 }
                 Err(error) => crate::logging::error(&format!("测速任务异常：{error}")),
             }
+            if completed_count == candidate_count || completed_count % 4 == 0 {
+                let mut state = shared.lock().await;
+                if state.refresh_progress.is_some() {
+                    state.refresh_progress = Some(crate::models::RefreshProgress {
+                        completed: completed_count,
+                        total: candidate_count,
+                    });
+                    let public = state.public();
+                    crate::xray::emit_state(&public);
+                }
+            }
         }
     }
     drop(probe);
+    if cancelled {
+        return finish_refresh(&shared, Err(anyhow!("已取消本轮节点选优"))).await;
+    }
 
     let result = async {
         let mut state = shared.lock().await;
+        if state
+            .refresh_cancel
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(anyhow!("已取消本轮节点选优"));
+        }
         let now = quality::now_ms();
         let strategy = state.persisted.selection_strategy;
         let successful: Vec<(Node, Option<u32>)> = measured_results
@@ -1159,6 +1453,19 @@ async fn refresh_best_node_impl_with_restart(
             manual_refresh,
         );
         state.last_check_at = Some(now);
+        if decision == SwitchDecision::Switch
+            && quality::should_defer_switch(
+                manual_refresh,
+                current_healthy,
+                state.is_transfer_active(),
+            )
+        {
+            state.switch_decider.reset_pending();
+            let reason = format!("检测到活跃传输，延后非紧急切换到 {best_name}");
+            crate::logging::info(&reason);
+            state.last_switch_reason = Some(reason);
+            return Ok(());
+        }
         match decision {
             SwitchDecision::Switch => {}
             SwitchDecision::Confirm => {
@@ -1228,6 +1535,31 @@ async fn refresh_best_node_impl_with_restart(
 #[tauri::command]
 pub async fn refresh_best_node(shared: tauri::State<'_, Shared>) -> Result<PublicState, String> {
     refresh_best_node_impl_with_restart(&shared, false, true).await
+}
+
+#[tauri::command]
+pub async fn start_refresh_best_node(
+    shared: tauri::State<'_, Shared>,
+) -> Result<PublicState, String> {
+    {
+        let mut state = shared.lock().await;
+        if state.refreshing {
+            return Ok(state.public());
+        }
+        state.refreshing = true;
+        state
+            .refresh_cancel
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        state.refresh_progress = None;
+        let public = state.public();
+        crate::xray::emit_state(&public);
+    }
+    let shared = shared.inner().clone();
+    let worker = shared.clone();
+    tokio::spawn(async move {
+        let _ = refresh_best_node_impl_with_restart(&worker, false, true).await;
+    });
+    Ok(shared.lock().await.public())
 }
 
 async fn measure_node(
@@ -1563,9 +1895,21 @@ pub fn spawn_connectivity_watchdog(shared: Shared) {
                         failure_snapshot.0
                     ));
                     let _ = update_all_subscriptions_impl(&shared, true).await;
+                    if !shared.lock().await.persisted.proxy_enabled {
+                        crate::logging::info("检测到用户已手动断开代理，取消本轮自愈重启");
+                        connectivity.mark_full_check();
+                        continue;
+                    }
                     if !proxy_is_healthy(port).await {
                         let mut state = shared.lock().await;
-                        if state.running {
+                        if !state.persisted.proxy_enabled || !state.running {
+                            let public = state.public();
+                            drop(state);
+                            crate::xray::emit_state(&public);
+                            connectivity.mark_full_check();
+                            continue;
+                        }
+                        {
                             crate::logging::error("订阅刷新后仍不可用，尝试重启代理核心");
                             state.connection_reason =
                                 Some("订阅刷新后仍不可用，正在重启代理核心".into());
@@ -1617,7 +1961,8 @@ mod tests {
     use super::{
         BACKGROUND_FULL_REFRESH_INTERVAL, ConnectivityState, FAILURE_LIMIT, FULL_DELAY_INTERVAL,
         MAX_CORE_RECOVERY_ATTEMPTS, RECOVERY_COOLDOWN, RefreshAfterUpdate, clamp_update_interval,
-        full_refresh_due, should_apply_best_node, should_refresh_after_update, validate_proxy_port,
+        find_migrated_node_name, full_refresh_due, should_apply_best_node,
+        should_refresh_after_update, validate_proxy_port,
     };
 
     #[test]
@@ -1813,5 +2158,40 @@ mod tests {
         ));
         assert!(super::node_changed_after_refresh(&Some(node.clone()), None));
         assert!(!super::node_changed_after_refresh(&None, None));
+    }
+
+    #[test]
+    fn renamed_node_selection_is_migrated_by_stable_id() {
+        let previous = crate::models::Node {
+            name: "旧名称".into(),
+            server: "example.com".into(),
+            port: 443,
+            protocol: "vless".into(),
+            uuid: "secret".into(),
+            host: "example.com".into(),
+            path: "/".into(),
+            fingerprint: "chrome".into(),
+            tls: true,
+            insecure: false,
+            alpn: Vec::new(),
+            delay: None,
+        };
+        let mut renamed = previous.clone();
+        renamed.name = "新名称".into();
+        let unrelated = crate::models::Node {
+            name: "其他".into(),
+            server: "other.example.com".into(),
+            ..previous.clone()
+        };
+        let nodes = vec![unrelated, renamed.clone()];
+        assert_eq!(
+            find_migrated_node_name("sub", &nodes, &previous).as_deref(),
+            Some("新名称")
+        );
+        let changed = crate::models::Node {
+            server: "changed.example.com".into(),
+            ..renamed
+        };
+        assert_eq!(find_migrated_node_name("sub", &[changed], &previous), None);
     }
 }

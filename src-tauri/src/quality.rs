@@ -13,6 +13,7 @@ pub enum SelectionStrategy {
     Latency,
     Stable,
     Quality,
+    Adaptive,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -99,6 +100,19 @@ impl NodeQuality {
     pub fn prune(&mut self, now_ms: i64, retention_hours: i64) {
         let cutoff = now_ms - retention_hours * 3_600_000;
         self.samples.retain(|sample| sample.at_ms >= cutoff);
+    }
+
+    pub fn latency_trend(&self, limit: usize) -> Vec<u32> {
+        self.samples
+            .iter()
+            .rev()
+            .filter(|sample| sample.success)
+            .filter_map(|sample| sample.latency_ms)
+            .take(limit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
     }
 
     pub fn score(&self, now_ms: i64) -> QualityScore {
@@ -224,7 +238,7 @@ fn weighted_percentile(values: &mut Vec<(f64, f64)>, percentile: f64) -> Option<
 
 pub fn strategy_score(strategy: SelectionStrategy, score: &QualityScore) -> Option<f64> {
     match strategy {
-        SelectionStrategy::Latency => None,
+        SelectionStrategy::Latency | SelectionStrategy::Adaptive => None,
         SelectionStrategy::Stable => {
             let mut components = Vec::new();
             if let Some(value) = score.stability { components.push((0.30, value)); }
@@ -261,6 +275,18 @@ pub fn candidate_value(
             let value = strategy_score(strategy, &score)?;
             Some(value * (0.5 + 0.5 * score.confidence))
         }
+        SelectionStrategy::Adaptive => {
+            let id = stable_node_id(namespace, node);
+            let Some(score) = quality.get(&id).map(|samples| samples.score(now_ms)) else {
+                return delay.map(latency_value);
+            };
+            if score.confidence >= 0.4 {
+                let value = strategy_score(SelectionStrategy::Quality, &score)?;
+                Some(value * (0.5 + 0.5 * score.confidence))
+            } else {
+                delay.map(latency_value)
+            }
+        }
     }
 }
 
@@ -271,6 +297,22 @@ pub fn choose_best(
     quality: &BTreeMap<String, NodeQuality>,
     now_ms: i64,
 ) -> Option<(String, Option<u32>, Option<f64>)> {
+    let strategy = match strategy {
+        SelectionStrategy::Adaptive => {
+            let sufficient = candidates.iter().any(|(node, _)| {
+                quality
+                    .get(&stable_node_id(namespace, node))
+                    .map(|samples| samples.score(now_ms).confidence >= 0.4)
+                    .unwrap_or(false)
+            });
+            if sufficient {
+                SelectionStrategy::Quality
+            } else {
+                SelectionStrategy::Latency
+            }
+        }
+        other => other,
+    };
     if strategy == SelectionStrategy::Latency {
         return candidates
             .iter()
@@ -291,6 +333,10 @@ pub fn choose_best(
         return Some((name, delay, score));
     }
     choose_best(SelectionStrategy::Latency, candidates, namespace, quality, now_ms)
+}
+
+pub fn should_defer_switch(manual: bool, current_healthy: bool, transfer_active: bool) -> bool {
+    !manual && current_healthy && transfer_active
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -522,5 +568,58 @@ mod tests {
         assert_eq!(quality_best.0, "stable");
         let stable_best = choose_best(SelectionStrategy::Stable, &candidates, "sub", &quality, now).unwrap();
         assert_eq!(stable_best.0, "stable");
+    }
+
+    #[test]
+    fn adaptive_strategy_falls_back_to_latency_until_confidence_is_sufficient() {
+        let now = 3_000_000_000i64;
+        let fast = node("fast", "1.1.1.1");
+        let stable = node("stable", "2.2.2.2");
+        let mut quality = BTreeMap::new();
+        let candidates = vec![(fast.clone(), Some(60)), (stable.clone(), Some(140))];
+        assert_eq!(
+            choose_best(SelectionStrategy::Adaptive, &candidates, "sub", &quality, now)
+                .unwrap()
+                .0,
+            "fast"
+        );
+        let mut stable_quality = NodeQuality::default();
+        for index in 0..16 {
+            stable_quality.record(QualitySample {
+                at_ms: now - index * 60_000,
+                success: true,
+                latency_ms: Some(140),
+                throughput_mbps: None,
+            });
+        }
+        quality.insert(stable_node_id("sub", &stable), stable_quality);
+        let mut fast_quality = NodeQuality::default();
+        for index in 0..16 {
+            fast_quality.record(QualitySample {
+                at_ms: now - index * 60_000,
+                success: index % 2 == 0,
+                latency_ms: Some(60),
+                throughput_mbps: None,
+            });
+        }
+        quality.insert(stable_node_id("sub", &fast), fast_quality);
+        assert_eq!(
+            choose_best(SelectionStrategy::Adaptive, &candidates, "sub", &quality, now)
+                .unwrap()
+                .0,
+            "stable"
+        );
+    }
+
+    #[test]
+    fn active_transfer_defers_only_non_urgent_automatic_switches() {
+        assert!(should_defer_switch(false, true, true));
+        assert!(!should_defer_switch(true, true, true));
+        assert!(!should_defer_switch(false, false, true));
+        assert!(!should_defer_switch(false, true, false));
+        let mut quality = NodeQuality::default();
+        quality.record(QualitySample { at_ms: 1, success: true, latency_ms: Some(100), throughput_mbps: None });
+        quality.record(QualitySample { at_ms: 2, success: true, latency_ms: Some(200), throughput_mbps: None });
+        assert_eq!(quality.latency_trend(8), vec![100, 200]);
     }
 }
