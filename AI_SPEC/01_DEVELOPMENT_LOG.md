@@ -1,5 +1,12 @@
 # EX1 开发与验收记录
 
+## v0.4.11 P0 生命周期、过期结果保护与核心更新事务加固
+
+- 状态变更协调：`RuntimeState` 增加 `generation`、活动节点/核心/端口/TUN 快照并在节点选择、订阅新增/删除/切换/更新、自动选择、核心偏好、端口、代理/TUN 开关等意图变化时递增；立即选优与自动选优捕获起始 generation，提交前同时校验订阅、触发模式、自动选择状态与 generation，过期结果直接忽略。新增 unit test 覆盖 generation 变化后拒绝迟到结果。
+- 重启事务：`restart()` 配置未变且健康时直接跳过；先校验端口、二进制和生成/写入候选配置（`*.next.*`）后才停止旧核心；启动失败时使用保存的旧节点/核心/端口/TUN 快照重建旧配置并恢复旧核心，成功则返回失败并提示已回滚，回滚失败明确上报。核心监听成功后提交配置文件并记录新 active 快照。
+- 核心更新事务：Xray 与 Mihomo 独立检查/安装/汇总 errors，单个失败不再中止另一核心，手动接口返回 `latest/updated/partial/error` 与逐核心错误；核心状态记录 `previous` 版本，`prune_versions` 只清理既非当前也非 previous 的目录；更新后启动失败自动 `rollback_updated` 到旧版本并重启恢复；版本展示始终取本地已验证版本，不用远端 tag 冒充。归档解压改用 `zip` 安全提取：拒绝绝对路径、`..`、反斜杠、符号链接、超量条目/解压体积和超大文件，二进制先 staging 校验版本后原子提交；下载/解压失败删除 staging/临时归档，并检查状态保存失败时不报告成功。
+- 安全与配置：订阅下载限制 8MB（Content-Length 与流式读取双重限制）；配置 JSON 保存改为临时文件 + 原子替换。`Cargo.toml` 增加 `zip`/`sha2` 直接依赖（离线缓存可用）。
+- 验证：`cargo test --offline` 41/41 通过（另 1 项真实核心冒烟 ignored）、`pnpm web:build` 通过，随后执行 `pnpm tauri build`。未完成：故障注入实测（重启失败回滚、部分更新失败、下载断网续传、恶意归档真实样本）、P1 综合质量选优/稳定节点 ID、P2 诊断面板与长稳资源测试，留待后续迭代。
 ## v0.4.10 核心自动更新（Xray-core / mihomo 官网最新版）
 
 - 新增 Windows `core_update` 模块：启动 10 秒后及每 6 小时自动查询 `XTLS/Xray-core` 与 `MetaCubeX/mihomo` 官方最新 Release，始终读取官方 tag 与 asset SHA-256；API 支持官方与 gh-proxy.com / gh-proxy.org / ghfast 多镜像（直连优先、系统代理回退）。

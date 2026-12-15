@@ -11,6 +11,8 @@ use std::{
 use tokio::task::JoinSet;
 use url::Url;
 
+const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;
+
 async fn fetch_once(url: &str, proxy_url: Option<String>) -> Result<Vec<Node>> {
     let mut builder = reqwest::Client::builder()
         .user_agent("mihomo/v1.19.33")
@@ -19,16 +21,33 @@ async fn fetch_once(url: &str, proxy_url: Option<String>) -> Result<Vec<Node>> {
     if let Some(proxy_url) = proxy_url {
         builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
     }
-    let text = builder
+    let mut response = builder
         .build()?
         .get(url)
         .send()
         .await
         .context("下载订阅失败")?
         .error_for_status()
-        .context("订阅服务器返回错误")?
-        .text()
-        .await?;
+        .context("订阅服务器返回错误")?;
+    if let Some(length) = response.content_length()
+        && length > MAX_SUBSCRIPTION_BYTES as u64
+    {
+        return Err(anyhow!(
+            "订阅响应过大（{length} 字节），已拒绝超过 {} MB 的内容",
+            MAX_SUBSCRIPTION_BYTES / 1024 / 1024
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("读取订阅内容失败")? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_SUBSCRIPTION_BYTES {
+            return Err(anyhow!(
+                "订阅响应超过 {} MB 上限，已停止读取",
+                MAX_SUBSCRIPTION_BYTES / 1024 / 1024
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8(bytes).context("订阅内容不是有效的 UTF-8 文本")?;
     parse_subscription(&text)
 }
 

@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
+use zip::ZipArchive;
 use tokio::sync::Mutex;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -22,6 +23,9 @@ const API_MIRRORS: [&str; 4] = [
     "https://ghfast.top/https://api.github.com",
 ];
 const R2_MIRROR_PREFIX: &str = "https://pub-8286e45086784e198b295b51ef585870.r2.dev/core/windows";
+const MAX_ARCHIVE_ENTRIES: usize = 200;
+const MAX_ARCHIVE_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
+const MAX_CORE_BINARY_SIZE: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CoreState {
@@ -29,6 +33,10 @@ struct CoreState {
     xray: Option<InstalledCore>,
     #[serde(default)]
     mihomo: Option<InstalledCore>,
+    #[serde(default)]
+    xray_previous: Option<InstalledCore>,
+    #[serde(default)]
+    mihomo_previous: Option<InstalledCore>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +54,7 @@ pub struct CoreUpdateOutcome {
     pub xray: String,
     pub mihomo: String,
     pub updated: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,7 +155,15 @@ pub fn mihomo_version() -> String {
 pub fn managed_binaries() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let state = read_state();
-    for entry in [state.xray.as_ref(), state.mihomo.as_ref()].into_iter().flatten() {
+    for entry in [
+        state.xray.as_ref(),
+        state.mihomo.as_ref(),
+        state.xray_previous.as_ref(),
+        state.mihomo_previous.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         let path = PathBuf::from(&entry.binary_path);
         if path.exists() {
             paths.push(path);
@@ -408,39 +425,81 @@ async fn download_asset(core: &str, release: &ReleaseInfo) -> Result<PathBuf> {
     Err(last_error.unwrap_or_else(|| anyhow!("核心包下载失败")))
 }
 
-fn find_executable(directory: &Path, core: &str) -> Result<PathBuf> {
-    let mut candidates = Vec::new();
-    let mut pending = vec![directory.to_path_buf()];
-    while let Some(current) = pending.pop() {
-        for entry in fs::read_dir(&current)?.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path
-                .extension()
-                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("exe"))
-            {
-                candidates.push(path);
+fn safe_entry_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains(':')
+        || name.contains('\\')
+    {
+        return false;
+    }
+    !name.split('/').any(|part| part == ".." || part.is_empty())
+}
+
+fn extract_core_binary(core: &str, release: &ReleaseInfo, archive_path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let archive_file = File::open(archive_path).context("打开核心归档失败")?;
+    let mut archive = ZipArchive::new(archive_file).context("解析核心归档失败")?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        bail!("核心归档条目数量异常：{}", archive.len());
+    }
+    let mut candidates: Vec<(usize, String, u64)> = Vec::new();
+    let mut total_uncompressed = 0u64;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).context("读取核心归档条目失败")?;
+        let name = entry.name().to_owned();
+        if !safe_entry_name(&name) {
+            bail!("核心归档包含不安全路径：{name}");
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170000;
+            if kind == 0o120000 {
+                bail!("核心归档包含符号链接：{name}");
             }
         }
-    }
-    candidates.sort_by_key(|path| {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if name == format!("{core}.exe") {
-            0
-        } else if name.contains(core) {
-            1
-        } else {
-            2
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED {
+            bail!("核心归档解压后体积异常");
         }
-    });
-    candidates
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.size() > MAX_CORE_BINARY_SIZE {
+            bail!("核心归档内文件过大：{name}");
+        }
+        let lower = name.to_lowercase();
+        if lower.ends_with(".exe") {
+            let filename = lower.rsplit('/').next().unwrap_or(&lower);
+            let priority = if filename == format!("{core}.exe") {
+                0
+            } else if filename.contains(core) {
+                1
+            } else {
+                2
+            };
+            candidates.push((priority, name, entry.size()));
+        }
+    }
+    candidates.sort_by_key(|(priority, name, _)| (*priority, name.clone()));
+    let (_, name, expected_size) = candidates
         .into_iter()
         .next()
-        .ok_or_else(|| anyhow!("核心压缩包内未找到可执行文件"))
+        .ok_or_else(|| anyhow!("核心压缩包内未找到可执行文件"))?;
+    let target_dir = core_root().join(core).join(&release.tag);
+    fs::create_dir_all(&target_dir)?;
+    let binary_name = format!("{core}.exe");
+    let final_path = target_dir.join(&binary_name);
+    let staged_path = target_dir.join(format!("{binary_name}.staging"));
+    let _ = fs::remove_file(&staged_path);
+    let mut entry = archive.by_name(&name).context("读取核心可执行文件失败")?;
+    let mut output = File::create(&staged_path).context("创建核心暂存文件失败")?;
+    let copied = std::io::copy(&mut entry, &mut output).context("解压核心可执行文件失败")?;
+    output.sync_all()?;
+    if copied != expected_size {
+        let _ = fs::remove_file(&staged_path);
+        bail!("核心可执行文件解压不完整");
+    }
+    Ok((staged_path, final_path))
 }
 
 fn verify_binary(core: &str, path: &Path) -> Result<String> {
@@ -468,81 +527,57 @@ fn verify_binary(core: &str, path: &Path) -> Result<String> {
     Ok(line.to_owned())
 }
 
-fn extract_core(core: &str, release: &ReleaseInfo, archive: &Path) -> Result<PathBuf> {
-    let target_dir = core_root().join(core).join(&release.tag);
-    let temp_dir = core_root()
-        .join("extract")
-        .join(format!("{core}-{}", release.tag));
-    if temp_dir.exists() {
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-    fs::create_dir_all(&temp_dir)?;
-    let system_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let tar = system_root.join("System32").join("tar.exe");
-    let status = Command::new(&tar)
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(&temp_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .context("调用系统解压工具失败")?;
-    if !status.success() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        bail!("解压核心包失败：{}", status);
-    }
-    let source = find_executable(&temp_dir, core)?;
-    let binary_name = format!("{core}.exe");
-    fs::create_dir_all(&target_dir)?;
-    let target = target_dir.join(&binary_name);
-    let temp_target = target_dir.join(format!("{binary_name}.partial"));
-    fs::copy(&source, &temp_target)?;
-    if target.exists() {
-        let _ = fs::remove_file(&target);
-    }
-    fs::rename(&temp_target, &target)?;
-    let _ = fs::remove_dir_all(&temp_dir);
-    Ok(target)
-}
-
-fn prune_versions(core: &str, current_tag: &str) {
+fn prune_versions(core: &str, keep_tags: &[String]) {
     let root = core_root().join(core);
     let Ok(entries) = fs::read_dir(&root) else {
         return;
     };
-    let mut others: Vec<_> = entries
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .filter(|entry| entry.file_name() != current_tag)
-        .collect();
-    others.sort_by_key(|entry| {
-        std::cmp::Reverse(entry.metadata().and_then(|meta| meta.modified()).ok())
-    });
-    for entry in others.into_iter().skip(1) {
-        let _ = fs::remove_dir_all(entry.path());
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !keep_tags.iter().any(|tag| tag == &name) {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 }
 
 async fn install_core(core: &str, release: &ReleaseInfo) -> Result<InstalledCore> {
     let archive = download_asset(core, release).await?;
-    let binary = extract_core(core, release, &archive)?;
-    let version_line = verify_binary(core, &binary)?;
-    let binary_size = fs::metadata(&binary)?.len();
+    let (staged, target) = match extract_core_binary(core, release, &archive) {
+        Ok(paths) => paths,
+        Err(error) => {
+            let _ = fs::remove_file(&archive);
+            return Err(error);
+        }
+    };
+    let version_line = match verify_binary(core, &staged) {
+        Ok(line) => line,
+        Err(error) => {
+            let _ = fs::remove_file(&staged);
+            let _ = fs::remove_file(&archive);
+            return Err(error);
+        }
+    };
+    let binary_size = fs::metadata(&staged)?.len();
+    if target.exists() {
+        let _ = fs::remove_file(&target);
+    }
+    fs::rename(&staged, &target)?;
     let _ = fs::remove_file(&archive);
-    prune_versions(core, &release.tag);
     crate::logging::info(&format!(
         "核心已安装：{core} {} -> {}（{}）",
         release.tag,
-        binary.to_string_lossy(),
+        target.to_string_lossy(),
         version_line
     ));
     Ok(InstalledCore {
         tag: release.tag.clone(),
         asset: release.asset.name.clone(),
         asset_sha256: release.asset.digest.clone(),
-        binary_path: binary.to_string_lossy().to_string(),
+        binary_path: target.to_string_lossy().to_string(),
         binary_size,
         installed_at: chrono::Local::now().to_rfc3339(),
     })
@@ -552,57 +587,128 @@ pub async fn check_and_update() -> Result<CoreUpdateOutcome> {
     let lock = update_lock();
     let _guard = lock.lock().await;
     let mut state = read_state();
-    let xray_release = latest_release("XTLS/Xray-core", "xray").await?;
-    let mihomo_release = latest_release("MetaCubeX/mihomo", "mihomo").await?;
-    let current_xray = state
-        .xray
-        .as_ref()
-        .filter(|entry| installed_valid(entry))
-        .map(|entry| entry.tag.clone())
-        .unwrap_or_else(|| BUNDLED_XRAY_VERSION.to_owned());
-    let current_mihomo = state
-        .mihomo
-        .as_ref()
-        .filter(|entry| installed_valid(entry))
-        .map(|entry| entry.tag.clone())
-        .unwrap_or_else(|| BUNDLED_MIHOMO_VERSION.to_owned());
     let mut updated = Vec::new();
-    if current_xray != xray_release.tag {
-        crate::logging::info(&format!(
-            "发现 Xray 核心更新：{current_xray} -> {}",
-            xray_release.tag
-        ));
-        let installed = install_core("xray", &xray_release).await?;
-        updated.push(format!("Xray {}", installed.tag));
-        state.xray = Some(installed);
-        save_state(&state)?;
+    let mut errors = Vec::new();
+
+    let mut xray_release = None;
+    match latest_release("XTLS/Xray-core", "xray").await {
+        Ok(release) => xray_release = Some(release),
+        Err(error) => errors.push(format!("Xray 检查失败：{error:#}")),
     }
-    if current_mihomo != mihomo_release.tag {
-        crate::logging::info(&format!(
-            "发现 Mihomo 核心更新：{current_mihomo} -> {}",
-            mihomo_release.tag
-        ));
-        let installed = install_core("mihomo", &mihomo_release).await?;
-        updated.push(format!("Mihomo {}", installed.tag));
-        state.mihomo = Some(installed);
-        save_state(&state)?;
+    if let Some(release) = xray_release {
+        let current = state
+            .xray
+            .as_ref()
+            .filter(|entry| installed_valid(entry))
+            .map(|entry| entry.tag.clone())
+            .unwrap_or_else(|| BUNDLED_XRAY_VERSION.to_owned());
+        if current != release.tag {
+            crate::logging::info(&format!(
+                "发现 Xray 核心更新：{current} -> {}",
+                release.tag
+            ));
+            match install_core("xray", &release).await {
+                Ok(installed) => {
+                    let keep_tags = [
+                        installed.tag.clone(),
+                        state
+                            .xray
+                            .as_ref()
+                            .filter(|entry| installed_valid(entry))
+                            .map(|entry| entry.tag.clone())
+                            .unwrap_or_default(),
+                    ];
+                    if state.xray.as_ref().is_some_and(installed_valid) {
+                        state.xray_previous = state.xray.clone();
+                    } else {
+                        state.xray_previous = None;
+                    }
+                    let tag = installed.tag.clone();
+                    state.xray = Some(installed);
+                    updated.push(format!("Xray {tag}"));
+                    if let Err(error) = save_state(&state) {
+                        updated.pop();
+                        errors.push(format!("Xray 状态保存失败：{error:#}"));
+                    } else {
+                        prune_versions(
+                            "xray",
+                            &keep_tags
+                                .into_iter()
+                                .filter(|tag| !tag.is_empty())
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+                Err(error) => errors.push(format!("Xray 更新失败：{error:#}")),
+            }
+        }
     }
-    let xray = state
-        .xray
-        .as_ref()
-        .filter(|entry| installed_valid(entry))
-        .map(|entry| entry.tag.clone())
-        .unwrap_or(xray_release.tag);
-    let mihomo = state
-        .mihomo
-        .as_ref()
-        .filter(|entry| installed_valid(entry))
-        .map(|entry| entry.tag.clone())
-        .unwrap_or(mihomo_release.tag);
-    if updated.is_empty() {
+
+    let mut mihomo_release = None;
+    match latest_release("MetaCubeX/mihomo", "mihomo").await {
+        Ok(release) => mihomo_release = Some(release),
+        Err(error) => errors.push(format!("Mihomo 检查失败：{error:#}")),
+    }
+    if let Some(release) = mihomo_release {
+        let current = state
+            .mihomo
+            .as_ref()
+            .filter(|entry| installed_valid(entry))
+            .map(|entry| entry.tag.clone())
+            .unwrap_or_else(|| BUNDLED_MIHOMO_VERSION.to_owned());
+        if current != release.tag {
+            crate::logging::info(&format!(
+                "发现 Mihomo 核心更新：{current} -> {}",
+                release.tag
+            ));
+            match install_core("mihomo", &release).await {
+                Ok(installed) => {
+                    let keep_tags = [
+                        installed.tag.clone(),
+                        state
+                            .mihomo
+                            .as_ref()
+                            .filter(|entry| installed_valid(entry))
+                            .map(|entry| entry.tag.clone())
+                            .unwrap_or_default(),
+                    ];
+                    if state.mihomo.as_ref().is_some_and(installed_valid) {
+                        state.mihomo_previous = state.mihomo.clone();
+                    } else {
+                        state.mihomo_previous = None;
+                    }
+                    let tag = installed.tag.clone();
+                    state.mihomo = Some(installed);
+                    updated.push(format!("Mihomo {tag}"));
+                    if let Err(error) = save_state(&state) {
+                        updated.pop();
+                        errors.push(format!("Mihomo 状态保存失败：{error:#}"));
+                    } else {
+                        prune_versions(
+                            "mihomo",
+                            &keep_tags
+                                .into_iter()
+                                .filter(|tag| !tag.is_empty())
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+                Err(error) => errors.push(format!("Mihomo 更新失败：{error:#}")),
+            }
+        }
+    }
+
+    let xray = xray_version();
+    let mihomo = mihomo_version();
+    if updated.is_empty() && errors.is_empty() {
         crate::logging::info(&format!("核心已是最新：Xray {xray} / Mihomo {mihomo}"));
     } else {
-        crate::logging::info(&format!("核心更新完成：{}", updated.join("、")));
+        if !updated.is_empty() {
+            crate::logging::info(&format!("核心更新成功项：{}", updated.join("、")));
+        }
+        for error in &errors {
+            crate::logging::error(&format!("核心更新失败项：{error}"));
+        }
     }
     if let Err(error) = crate::xray::sync_bundled_mihomo_update() {
         crate::logging::error(&format!("同步安装目录 mihomo.exe 失败：{error:#}"));
@@ -611,12 +717,39 @@ pub async fn check_and_update() -> Result<CoreUpdateOutcome> {
         xray,
         mihomo,
         updated,
+        errors,
     })
+}
+
+pub fn rollback_updated(updated: &[String]) -> Vec<String> {
+    let mut state = read_state();
+    let mut rolled_back = Vec::new();
+    if updated.iter().any(|item| item.starts_with("Xray "))
+        && let Some(previous) = state.xray_previous.take().filter(|entry| installed_valid(entry))
+    {
+        rolled_back.push(format!("Xray {}", previous.tag));
+        state.xray = Some(previous);
+    }
+    if updated.iter().any(|item| item.starts_with("Mihomo "))
+        && let Some(previous) = state.mihomo_previous.take().filter(|entry| installed_valid(entry))
+    {
+        rolled_back.push(format!("Mihomo {}", previous.tag));
+        state.mihomo = Some(previous);
+    }
+    if !rolled_back.is_empty() {
+        if let Err(error) = save_state(&state) {
+            crate::logging::error(&format!("核心回滚状态保存失败：{error:#}"));
+        }
+        if let Err(error) = crate::xray::sync_bundled_mihomo_update() {
+            crate::logging::error(&format!("回滚后同步 mihomo.exe 失败：{error:#}"));
+        }
+    }
+    rolled_back
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GithubAsset, GithubRelease, file_sha256, select_asset};
+    use super::{GithubAsset, GithubRelease, file_sha256, safe_entry_name, select_asset};
     use std::{
         fs,
         io::Write,
@@ -657,6 +790,18 @@ mod tests {
             }],
         };
         assert!(select_asset("xray", "v26.11.9", &missing_digest).is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_archive_entry_paths() {
+        assert!(safe_entry_name("xray.exe"));
+        assert!(safe_entry_name("folder/mihomo-windows-amd64.exe"));
+        assert!(!safe_entry_name("../evil.exe"));
+        assert!(!safe_entry_name("folder/../../evil.exe"));
+        assert!(!safe_entry_name("/absolute.exe"));
+        assert!(!safe_entry_name("C:/windows/evil.exe"));
+        assert!(!safe_entry_name(r"folder\evil.exe"));
+        assert!(!safe_entry_name(""));
     }
 
     #[test]

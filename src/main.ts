@@ -25,10 +25,11 @@ interface UpdateInfo {
 }
 
 interface CoreUpdateResult {
-  status: 'latest' | 'updated'
+  status: 'latest' | 'updated' | 'partial' | 'error'
   xray: string
   mihomo: string
   updated: string[]
+  errors: string[]
 }
 
 type CorePreference = 'auto' | 'xray' | 'mihomo'
@@ -759,7 +760,12 @@ elements.checkCoreUpdate.addEventListener('click', async () => {
   render()
   try {
     const result = await invoke<CoreUpdateResult>('check_core_update')
-    if (result.updated?.length) {
+    if (result.errors?.length) {
+      if (result.updated?.length) {
+        showToast(`部分核心已更新：${result.updated.join('、')}`)
+      }
+      showError(`核心更新未完全成功：${result.errors.join('；')}`, '核心更新失败')
+    } else if (result.updated?.length) {
       showToast(`核心已更新并重载：${result.updated.join('、')}`)
     } else {
       showToast(`核心已是最新：${result.xray} / ${result.mihomo}`)

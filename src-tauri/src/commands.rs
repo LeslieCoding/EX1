@@ -92,8 +92,9 @@ fn should_apply_best_node(
     manual_refresh: bool,
     auto_select_now: bool,
     same_subscription: bool,
+    generation_matches: bool,
 ) -> bool {
-    same_subscription && (manual_refresh || auto_select_now)
+    same_subscription && generation_matches && (manual_refresh || auto_select_now)
 }
 
 fn node_changed_after_refresh(previous: &Option<Node>, current: Option<Node>) -> bool {
@@ -177,6 +178,7 @@ pub async fn add_subscription(
                 .first()
                 .and_then(crate::models::default_node_name);
         }
+        state.bump_generation();
         Ok(())
     }
     .await;
@@ -191,6 +193,7 @@ pub async fn delete_subscription(
     let result = async {
         let mut state = shared.lock().await;
         state.persisted.subscriptions.retain(|item| item.id != id);
+        state.bump_generation();
         if state.persisted.current_subscription.as_deref() == Some(id.as_str()) {
             state.persisted.current_subscription = state
                 .persisted
@@ -227,6 +230,7 @@ pub async fn select_subscription(
             .and_then(crate::models::default_node_name);
         state.persisted.current_subscription = Some(id);
         state.persisted.current_node = first_node;
+        state.bump_generation();
         if state.persisted.proxy_enabled {
             state.restart()?;
         }
@@ -272,6 +276,7 @@ async fn update_subscription_impl(id: &str, shared: &Shared) -> Result<PublicSta
                 .ok_or_else(|| anyhow!("订阅不存在"))?;
             subscription.nodes = nodes;
         }
+        state.bump_generation();
         if is_current {
             repair_current_node(&mut state);
             let node_changed =
@@ -340,6 +345,7 @@ async fn update_all_subscriptions_impl_with_policy(
             let mut state = shared.lock().await;
             let current_was_valid = has_valid_current_node(&state);
             let previous_node = state.current_node().ok();
+            let mut any_updated = false;
             for (id, result) in results {
                 match result {
                     Ok(nodes) => {
@@ -350,6 +356,7 @@ async fn update_all_subscriptions_impl_with_policy(
                             .find(|item| item.id == id)
                         {
                             subscription.nodes = nodes;
+                            any_updated = true;
                         }
                     }
                     Err(error) => {
@@ -363,6 +370,9 @@ async fn update_all_subscriptions_impl_with_policy(
                         errors.push(format!("{name}：{error:#}（已保留原节点）"));
                     }
                 }
+            }
+            if any_updated {
+                state.bump_generation();
             }
             repair_current_node(&mut state);
             let node_changed =
@@ -429,6 +439,7 @@ pub async fn select_node(
             return Err(anyhow!("节点不存在"));
         }
         state.persisted.current_node = Some(name);
+        state.bump_generation();
         if state.running || state.persisted.proxy_enabled {
             state.restart()?;
         }
@@ -447,6 +458,7 @@ pub async fn set_auto_select(
         let result = async {
             let mut state = shared.lock().await;
             state.persisted.auto_select = false;
+            state.bump_generation();
             Ok(())
         }
         .await;
@@ -455,6 +467,7 @@ pub async fn set_auto_select(
     let has_subscription = {
         let mut state = shared.lock().await;
         state.persisted.auto_select = true;
+        state.bump_generation();
         let has_subscription = state.persisted.current_subscription.is_some();
         if has_subscription {
             state.refreshing = true;
@@ -491,6 +504,7 @@ pub async fn set_core_preference(
                 )
         });
         state.persisted.core_preference = preference;
+        state.bump_generation();
         if switching_active_core && (state.running || state.persisted.proxy_enabled) {
             if let Err(error) = state.restart() {
                 state.persisted.core_preference = previous;
@@ -520,6 +534,7 @@ pub async fn set_proxy_enabled(
     let result = async {
         let mut state = shared.lock().await;
         let port = state.persisted.proxy_port;
+        state.bump_generation();
         if enabled {
             state.restart()?;
             if !state.persisted.tun_enabled
@@ -595,6 +610,7 @@ pub async fn set_tun_enabled(
     let result = async {
         let mut state = shared.lock().await;
         state.persisted.tun_enabled = enabled;
+        state.bump_generation();
         let port = state.persisted.proxy_port;
         if enabled {
             state.persisted.proxy_enabled = true;
@@ -628,6 +644,7 @@ pub async fn set_proxy_port(
             system_proxy::disable(previous)?;
         }
         state.persisted.proxy_port = requested;
+        state.bump_generation();
         if state.persisted.proxy_enabled || state.persisted.tun_enabled {
             if let Err(error) = state.restart() {
                 state.persisted.proxy_port = previous;
@@ -708,6 +725,32 @@ async fn restart_after_core_update(shared: &Shared, updated: &[String]) -> Resul
     let mut state = shared.lock().await;
     if state.running || state.persisted.proxy_enabled {
         if let Err(error) = state.restart() {
+            let rolled_back = crate::core_update::rollback_updated(updated);
+            if !rolled_back.is_empty() {
+                crate::logging::error(&format!(
+                    "新核心启动失败，回滚到已安装旧版本：{}（原因：{error:#}）",
+                    rolled_back.join("、")
+                ));
+                if let Err(rollback_error) = state.restart() {
+                    let message = format!(
+                        "核心更新后启动失败，回滚重启也失败：{rollback_error:#}"
+                    );
+                    crate::logging::error(&message);
+                    state.last_error = Some(message.clone());
+                    let public = state.public();
+                    crate::xray::emit_state(&public);
+                    return Err(message);
+                }
+                let message = format!(
+                    "新核心启动失败，已回滚到 {} 并恢复代理：{error:#}",
+                    rolled_back.join("、")
+                );
+                crate::logging::info(&message);
+                state.last_error = Some(message.clone());
+                let public = state.public();
+                crate::xray::emit_state(&public);
+                return Err(message);
+            }
             let message = format!("核心已更新，但重启代理失败：{error:#}");
             crate::logging::error(&message);
             state.last_error = Some(message.clone());
@@ -739,11 +782,19 @@ pub async fn check_core_update(
         let public = shared.lock().await.public();
         crate::xray::emit_state(&public);
     }
+    let status = if !outcome.errors.is_empty() {
+        if outcome.updated.is_empty() { "error" } else { "partial" }
+    } else if outcome.updated.is_empty() {
+        "latest"
+    } else {
+        "updated"
+    };
     Ok(serde_json::json!({
-        "status": if outcome.updated.is_empty() { "latest" } else { "updated" },
+        "status": status,
         "xray": outcome.xray,
         "mihomo": outcome.mihomo,
         "updated": outcome.updated,
+        "errors": outcome.errors,
     }))
 }
 
@@ -881,7 +932,7 @@ async fn refresh_best_node_impl_with_restart(
             crate::xray::emit_state(&public);
         }
     }
-    let (subscription_id, subscription_name, candidates, auto_select_at_start) = {
+    let (subscription_id, subscription_name, candidates, auto_select_at_start, generation) = {
         let state = shared.lock().await;
         let Some(subscription) = state
             .persisted
@@ -901,6 +952,7 @@ async fn refresh_best_node_impl_with_restart(
                 .cloned()
                 .collect::<Vec<_>>(),
             state.persisted.auto_select,
+            state.generation,
         )
     };
     if candidates.is_empty() {
@@ -982,8 +1034,9 @@ async fn refresh_best_node_impl_with_restart(
             manual_refresh,
             state.persisted.auto_select,
             same_subscription,
+            state.generation == generation,
         ) {
-            crate::logging::info("忽略已过期订阅的选优结果");
+            crate::logging::info("忽略已过期订阅或用户操作后的选优结果");
             return Ok(());
         }
         let best_still_exists = state
@@ -1341,16 +1394,23 @@ mod tests {
 
     #[test]
     fn manual_one_shot_selection_applies_when_auto_select_is_off() {
-        assert!(should_apply_best_node(true, false, true));
-        assert!(should_apply_best_node(true, true, true));
-        assert!(!should_apply_best_node(true, false, false));
+        assert!(should_apply_best_node(true, false, true, true));
+        assert!(should_apply_best_node(true, true, true, true));
+        assert!(!should_apply_best_node(true, false, false, true));
     }
 
     #[test]
     fn stale_auto_selection_is_ignored_after_auto_select_is_turned_off() {
-        assert!(!should_apply_best_node(false, false, true));
-        assert!(should_apply_best_node(false, true, true));
-        assert!(!should_apply_best_node(false, true, false));
+        assert!(!should_apply_best_node(false, false, true, true));
+        assert!(should_apply_best_node(false, true, true, true));
+        assert!(!should_apply_best_node(false, true, false, true));
+    }
+
+    #[test]
+    fn stale_selection_is_ignored_after_generation_changes() {
+        assert!(!should_apply_best_node(true, false, true, false));
+        assert!(!should_apply_best_node(false, true, true, false));
+        assert!(should_apply_best_node(true, false, true, true));
     }
 
     #[test]

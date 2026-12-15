@@ -182,7 +182,11 @@ pub struct RuntimeState {
     pub last_error: Option<String>,
     pub update: Option<crate::update::UpdateInfo>,
     pub refreshing: bool,
+    pub generation: u64,
     active_core: Option<CoreKind>,
+    active_node: Option<Node>,
+    active_port: Option<u16>,
+    active_tun: bool,
     child: Option<Child>,
 }
 
@@ -217,7 +221,11 @@ impl RuntimeState {
             last_error: None,
             update: None,
             refreshing: false,
+            generation: 0,
             active_core: None,
+            active_node: None,
+            active_port: None,
+            active_tun: false,
             child: None,
         };
         if migrated {
@@ -229,12 +237,22 @@ impl RuntimeState {
         state
     }
 
+    pub fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     pub fn save(&self) -> Result<()> {
         let path = config_file();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, serde_json::to_string_pretty(&self.persisted)?)?;
+        let temporary = path.with_extension("json.tmp");
+        let text = serde_json::to_string_pretty(&self.persisted)?;
+        fs::write(&temporary, &text)?;
+        if fs::rename(&temporary, &path).is_err() {
+            fs::copy(&temporary, &path)?;
+            let _ = fs::remove_file(&temporary);
+        }
         Ok(())
     }
 
@@ -278,20 +296,27 @@ impl RuntimeState {
     }
 
     pub fn restart(&mut self) -> Result<()> {
-        self.stop()?;
+        let node = self.current_node()?;
         let port = self.persisted.proxy_port;
-        if port_open(port) {
+        let tun_enabled = self.persisted.tun_enabled;
+        let core = resolve_core(self.persisted.core_preference, &node.protocol, tun_enabled);
+        if self.running
+            && self.active_core == Some(core)
+            && self.active_port == Some(port)
+            && self.active_tun == tun_enabled
+            && self
+                .active_node
+                .as_ref()
+                .is_some_and(|active| active.has_same_connection(&node))
+        {
+            return Ok(());
+        }
+        if !self.running && port_open(port) {
             return Err(anyhow!(
                 "代理端口 {} 仍被其他进程占用",
                 crate::system_proxy::ex1_address(port)
             ));
         }
-        let node = self.current_node()?;
-        let core = resolve_core(
-            self.persisted.core_preference,
-            &node.protocol,
-            self.persisted.tun_enabled,
-        );
         let preference = match self.persisted.core_preference {
             CorePreference::Auto => "自动",
             CorePreference::Xray => "固定 Xray",
@@ -302,54 +327,95 @@ impl RuntimeState {
             node.name,
             node.protocol,
             core.as_str(),
-            self.persisted.tun_enabled
+            tun_enabled
         ));
-        if self.persisted.tun_enabled {
-            ensure_geo_assets()?;
-            let config_path = config_file().with_file_name("mihomo-tun.yaml");
-            fs::write(
-                &config_path,
-                serde_yaml_ng::to_string(&tun_config(&node, port))?,
-            )?;
+        let candidate = PreparedCore::prepare(&node, core, port, tun_enabled)?;
+        let previous_node = self.active_node.clone();
+        let previous_core = self.active_core;
+        let previous_port = self.active_port.unwrap_or(port);
+        let previous_tun = self.active_tun;
+        let was_running = self.running;
+        self.stop_core_process()?;
+        match self.start_prepared(candidate) {
+            Ok(()) => {
+                self.active_node = Some(node);
+                self.active_core = Some(core);
+                self.active_port = Some(port);
+                self.active_tun = tun_enabled;
+                self.running = true;
+                self.bump_generation();
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.stop_core_process();
+                if was_running
+                    && let Some(previous_node) = previous_node
+                {
+                    let previous_core = previous_core.unwrap_or_else(|| {
+                        resolve_core(
+                            self.persisted.core_preference,
+                            &previous_node.protocol,
+                            previous_tun,
+                        )
+                    });
+                    crate::logging::error(&format!(
+                        "新核心启动失败，尝试恢复原配置：{error:#}"
+                    ));
+                    let rollback = PreparedCore::prepare(
+                        &previous_node,
+                        previous_core,
+                        previous_port,
+                        previous_tun,
+                    )
+                    .and_then(|prepared| {
+                        self.start_prepared(prepared)?;
+                        self.active_node = Some(previous_node.clone());
+                        self.active_core = Some(previous_core);
+                        self.active_port = Some(previous_port);
+                        self.active_tun = previous_tun;
+                        self.running = true;
+                        Ok(())
+                    });
+                    match rollback {
+                        Ok(()) => {
+                            crate::logging::info(&format!(
+                                "已恢复原核心：节点={}，核心={}，端口={previous_port}",
+                                previous_node.name,
+                                previous_core.as_str()
+                            ));
+                            return Err(error.context("新配置启动失败，已恢复原核心"));
+                        }
+                        Err(rollback_error) => {
+                            crate::logging::error(&format!(
+                                "恢复原核心失败：{rollback_error:#}"
+                            ));
+                            return Err(error.context(format!(
+                                "新配置启动失败，恢复原核心也失败：{rollback_error:#}"
+                            )));
+                        }
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn start_prepared(&mut self, prepared: PreparedCore) -> Result<()> {
+        let port = prepared.port;
+        if prepared.tun_enabled {
+            if let Some(parent) = prepared.config_final.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&prepared.config_final, &prepared.config_text)?;
             system_proxy::suspend(port)?;
             tun::start(port)?;
+            self.child = None;
             self.running = true;
             self.active_core = Some(CoreKind::Mihomo);
             return Ok(());
         }
-        let uses_mihomo = core == CoreKind::Mihomo;
-        let core_log_name = core.as_str();
-        let mut command = if uses_mihomo {
-            ensure_geo_assets()?;
-            let config_path = config_file().with_file_name("mihomo.yaml");
-            fs::write(
-                &config_path,
-                serde_yaml_ng::to_string(&mihomo_config(&node, port))?,
-            )?;
-            let mut command = Command::new(mihomo_path());
-            command
-                .arg("-d")
-                .arg(config_file().parent().context("配置目录不存在")?)
-                .arg("-f")
-                .arg(config_path);
-            command
-        } else {
-            let config_path = config_file().with_file_name("xray.json");
-            fs::write(
-                &config_path,
-                serde_json::to_string_pretty(&xray_config(&node, port))?,
-            )?;
-            let xray_binary = binary_path();
-            let asset_dir = xray_asset_dir();
-            let mut command = Command::new(xray_binary);
-            command
-                .env("XRAY_LOCATION_ASSET", asset_dir)
-                .arg("run")
-                .arg("-c")
-                .arg(config_path);
-            command
-        };
-        let (stdout, stderr) = crate::logging::child_output(core_log_name);
+        let mut command = prepared.command.context("核心启动命令缺失")?;
+        let (stdout, stderr) = crate::logging::child_output(prepared.core.as_str());
         let mut child = command
             .stdout(stdout)
             .stderr(stderr)
@@ -359,24 +425,120 @@ impl RuntimeState {
         if let Err(error) = wait_for_listener(&mut child, port) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = fs::remove_file(&prepared.config_next);
             return Err(error);
+        }
+        if prepared.config_next != prepared.config_final {
+            let _ = fs::remove_file(&prepared.config_final);
+            if let Err(error) = fs::rename(&prepared.config_next, &prepared.config_final) {
+                crate::logging::error(&format!("保存核心配置失败：{error:#}"));
+            }
         }
         self.child = Some(child);
         self.running = true;
-        self.active_core = Some(core);
+        self.active_core = Some(prepared.core);
         Ok(())
     }
 
-    pub fn stop(&mut self) -> Result<()> {
+    fn stop_core_process(&mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        tun::stop(self.persisted.proxy_port);
+        let port = self.active_port.unwrap_or(self.persisted.proxy_port);
+        tun::stop(port);
         let result = cleanup_cores(false).map(|_| ());
         self.running = false;
         self.active_core = None;
         result
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        let result = self.stop_core_process();
+        self.active_node = None;
+        self.active_port = None;
+        self.active_tun = false;
+        result
+    }
+}
+
+struct PreparedCore {
+    core: CoreKind,
+    port: u16,
+    tun_enabled: bool,
+    config_next: PathBuf,
+    config_final: PathBuf,
+    config_text: String,
+    command: Option<Command>,
+}
+
+impl PreparedCore {
+    fn prepare(node: &Node, core: CoreKind, port: u16, tun_enabled: bool) -> Result<Self> {
+        let directory = config_file().parent().context("配置目录不存在")?.to_path_buf();
+        fs::create_dir_all(&directory)?;
+        if tun_enabled {
+            ensure_geo_assets()?;
+            let config_text = serde_yaml_ng::to_string(&tun_config(node, port))?;
+            let final_path = directory.join("mihomo-tun.yaml");
+            return Ok(Self {
+                core: CoreKind::Mihomo,
+                port,
+                tun_enabled,
+                config_next: directory.join("mihomo-tun.next.yaml"),
+                config_final: final_path,
+                config_text,
+                command: None,
+            });
+        }
+        match core {
+            CoreKind::Mihomo => {
+                ensure_geo_assets()?;
+                let binary = mihomo_path();
+                if !binary.is_file() {
+                    return Err(anyhow!("找不到 Mihomo 核心：{}", binary.to_string_lossy()));
+                }
+                let config_text = serde_yaml_ng::to_string(&mihomo_config(node, port))?;
+                let next = directory.join("mihomo.next.yaml");
+                let final_path = directory.join("mihomo.yaml");
+                fs::write(&next, &config_text)?;
+                let mut command = Command::new(binary);
+                command.arg("-d").arg(&directory).arg("-f").arg(&next);
+                Ok(Self {
+                    core,
+                    port,
+                    tun_enabled,
+                    config_next: next,
+                    config_final: final_path,
+                    config_text,
+                    command: Some(command),
+                })
+            }
+            CoreKind::Xray => {
+                let binary = binary_path();
+                if !binary.is_file() {
+                    return Err(anyhow!("找不到 Xray 核心：{}", binary.to_string_lossy()));
+                }
+                let config_text = serde_json::to_string_pretty(&xray_config(node, port))?;
+                let next = directory.join("xray.next.json");
+                let final_path = directory.join("xray.json");
+                fs::write(&next, &config_text)?;
+                let mut command = Command::new(binary);
+                command
+                    .env("XRAY_LOCATION_ASSET", xray_asset_dir())
+                    .arg("run")
+                    .arg("-c")
+                    .arg(&next);
+                Ok(Self {
+                    core,
+                    port,
+                    tun_enabled,
+                    config_next: next,
+                    config_final: final_path,
+                    config_text,
+                    command: Some(command),
+                })
+            }
+        }
     }
 }
 
