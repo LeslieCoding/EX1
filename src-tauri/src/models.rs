@@ -195,6 +195,8 @@ pub struct PublicState {
     pub update: Option<crate::update::UpdateInfo>,
     pub running: bool,
     pub refreshing: bool,
+    pub xray_core_version: String,
+    pub mihomo_core_version: String,
     pub last_error: Option<String>,
 }
 
@@ -228,6 +230,8 @@ impl PublicState {
             update,
             running,
             refreshing: false,
+            xray_core_version: crate::core_update::xray_version(),
+            mihomo_core_version: crate::core_update::mihomo_version(),
             last_error,
         }
     }

@@ -89,7 +89,17 @@ fn process_path(handle: &OwnedHandle) -> Option<PathBuf> {
 }
 
 fn cleanup_cores(include_current_children: bool) -> Result<usize> {
-    let targets = [binary_path(), mihomo_path()].map(|path| normalize_windows_path(&path));
+    let mut core_paths = vec![
+        binary_path(),
+        mihomo_path(),
+        bundled_xray_path(),
+        bundled_mihomo_path(),
+    ];
+    core_paths.extend(crate::core_update::managed_binaries());
+    let targets: Vec<String> = core_paths
+        .iter()
+        .map(|path| normalize_windows_path(path))
+        .collect();
     let snapshot = OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })
         .ok_or_else(|| anyhow!("无法枚举残留代理核心"))?;
     let mut entry = ProcessEntry32 {
@@ -330,10 +340,7 @@ impl RuntimeState {
                 serde_json::to_string_pretty(&xray_config(&node, port))?,
             )?;
             let xray_binary = binary_path();
-            let asset_dir = xray_binary
-                .parent()
-                .context("Xray 资源目录不存在")?
-                .to_path_buf();
+            let asset_dir = xray_asset_dir();
             let mut command = Command::new(xray_binary);
             command
                 .env("XRAY_LOCATION_ASSET", asset_dir)
@@ -410,13 +417,7 @@ fn config_file() -> PathBuf {
         .join("config.json")
 }
 
-fn binary_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("EX1_XRAY_PATH")
-        .map(PathBuf::from)
-        .filter(|path| path.exists())
-    {
-        return path;
-    }
+fn bundled_xray_path() -> PathBuf {
     #[cfg(debug_assertions)]
     {
         let development = PathBuf::from("src-tauri/sidecar/xray.exe");
@@ -431,7 +432,7 @@ fn binary_path() -> PathBuf {
         .expect("failed to locate bundled Xray")
 }
 
-fn mihomo_path() -> PathBuf {
+fn bundled_mihomo_path() -> PathBuf {
     #[cfg(debug_assertions)]
     {
         let development = PathBuf::from("src-tauri/sidecar/mihomo.exe");
@@ -446,11 +447,74 @@ fn mihomo_path() -> PathBuf {
         .expect("failed to locate bundled mihomo")
 }
 
-fn ensure_geo_assets() -> Result<()> {
-    let source_dir = binary_path()
+fn binary_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("EX1_XRAY_PATH")
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+    {
+        return path;
+    }
+    if let Some(path) = crate::core_update::active_binary("xray") {
+        return path;
+    }
+    bundled_xray_path()
+}
+
+fn mihomo_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("EX1_MIHOMO_PATH")
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+    {
+        return path;
+    }
+    if let Some(path) = crate::core_update::active_binary("mihomo") {
+        return path;
+    }
+    bundled_mihomo_path()
+}
+
+pub(crate) fn sync_bundled_mihomo_update() -> Result<()> {
+    let Some(active) = crate::core_update::active_binary("mihomo") else {
+        return Ok(());
+    };
+    let target = bundled_mihomo_path();
+    let active_size = fs::metadata(&active)?.len();
+    if fs::metadata(&target).is_ok_and(|metadata| metadata.len() == active_size) {
+        return Ok(());
+    }
+    let temporary = target.with_extension("exe.partial");
+    fs::copy(&active, &temporary)?;
+    let backup = target.with_extension("exe.old");
+    if target.exists() {
+        let _ = fs::remove_file(&backup);
+        if let Err(error) = fs::rename(&target, &backup) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error).context("替换安装目录 mihomo.exe 失败");
+        }
+    }
+    if let Err(error) = fs::rename(&temporary, &target) {
+        if backup.exists() {
+            let _ = fs::rename(&backup, &target);
+        }
+        return Err(error).context("安装新版 mihomo.exe 失败");
+    }
+    let _ = fs::remove_file(&backup);
+    crate::logging::info(&format!(
+        "已同步安装目录 mihomo.exe：{}",
+        target.to_string_lossy()
+    ));
+    Ok(())
+}
+
+fn xray_asset_dir() -> PathBuf {
+    bundled_xray_path()
         .parent()
-        .context("代理核心资源目录不存在")?
-        .to_path_buf();
+        .expect("Xray 资源目录不存在")
+        .to_path_buf()
+}
+
+fn ensure_geo_assets() -> Result<()> {
+    let source_dir = xray_asset_dir();
     let target_dir = config_file()
         .parent()
         .context("配置目录不存在")?

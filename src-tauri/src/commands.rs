@@ -704,6 +704,81 @@ pub async fn check_update(shared: tauri::State<'_, Shared>) -> Result<PublicStat
     Ok(public)
 }
 
+async fn restart_after_core_update(shared: &Shared, updated: &[String]) -> Result<(), String> {
+    let mut state = shared.lock().await;
+    if state.running || state.persisted.proxy_enabled {
+        if let Err(error) = state.restart() {
+            let message = format!("核心已更新，但重启代理失败：{error:#}");
+            crate::logging::error(&message);
+            state.last_error = Some(message.clone());
+            let public = state.public();
+            crate::xray::emit_state(&public);
+            return Err(message);
+        }
+    }
+    crate::logging::info(&format!("核心已更新并重载：{}", updated.join("、")));
+    let public = state.public();
+    crate::xray::emit_state(&public);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn check_core_update(
+    shared: tauri::State<'_, Shared>,
+) -> Result<serde_json::Value, String> {
+    let outcome = crate::core_update::check_and_update()
+        .await
+        .map_err(|error| {
+            let message = format!("{error:#}");
+            crate::logging::error(&format!("手动核心更新失败：{message}"));
+            message
+        })?;
+    if !outcome.updated.is_empty() {
+        restart_after_core_update(&shared, &outcome.updated).await?;
+    } else {
+        let public = shared.lock().await.public();
+        crate::xray::emit_state(&public);
+    }
+    Ok(serde_json::json!({
+        "status": if outcome.updated.is_empty() { "latest" } else { "updated" },
+        "xray": outcome.xray,
+        "mihomo": outcome.mihomo,
+        "updated": outcome.updated,
+    }))
+}
+
+pub fn spawn_core_update_checker(shared: Shared) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut failures = 0u32;
+        loop {
+            match crate::core_update::check_and_update().await {
+                Ok(outcome) => {
+                    failures = 0;
+                    if !outcome.updated.is_empty()
+                        && let Err(error) =
+                            restart_after_core_update(&shared, &outcome.updated).await
+                    {
+                        crate::logging::error(&format!("自动核心更新重载失败：{error}"));
+                    }
+                    tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                }
+                Err(error) => {
+                    failures = failures.saturating_add(1);
+                    crate::logging::error(&format!("自动核心更新失败：{error:#}"));
+                    let wait = if failures < 3 {
+                        Duration::from_secs(u64::from(failures) * 5 * 60)
+                    } else {
+                        failures = 0;
+                        Duration::from_secs(6 * 60 * 60)
+                    };
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn install_update(
     app: tauri::AppHandle,

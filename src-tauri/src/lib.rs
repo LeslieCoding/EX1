@@ -1,4 +1,9 @@
 mod commands;
+#[cfg(target_os = "windows")]
+mod core_update;
+#[cfg(not(target_os = "windows"))]
+#[path = "core_update_linux.rs"]
+mod core_update;
 mod logging;
 mod models;
 mod paths;
@@ -104,7 +109,8 @@ pub fn run() {
             commands::spawn_core_watchdog(shared_for_setup.clone());
             #[cfg(not(target_os = "windows"))]
             commands::spawn_connectivity_watchdog(shared_for_setup.clone());
-            commands::spawn_update_checker(shared_for_setup);
+            commands::spawn_update_checker(shared_for_setup.clone());
+            commands::spawn_core_update_checker(shared_for_setup);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -133,6 +139,7 @@ pub fn run() {
             commands::set_auto_update,
             commands::check_update,
             commands::install_update,
+            commands::check_core_update,
             commands::refresh_best_node,
         ])
         .run(tauri::generate_context!())

@@ -1,5 +1,14 @@
 # EX1 开发与验收记录
 
+## v0.4.10 核心自动更新（Xray-core / mihomo 官网最新版）
+
+- 新增 Windows `core_update` 模块：启动 10 秒后及每 6 小时自动查询 `XTLS/Xray-core` 与 `MetaCubeX/mihomo` 官方最新 Release，始终读取官方 tag 与 asset SHA-256；API 支持官方与 gh-proxy.com / gh-proxy.org / ghfast 多镜像（直连优先、系统代理回退）。
+- 下载支持 R2 镜像、ghfast.top、gh-proxy.org、gh-proxy.com、官方地址多线路与 HTTP Range `.partial` 断点续传，校验大小和官方 SHA-256 后用系统 tar 解压、运行版本命令核验可执行文件并安装到 `%APPDATA%\EX1\core-updates\<core>\<tag>`；保留当前版本与一个旧版本。
+- `binary_path()` / `mihomo_path()` 优先解析已安装的更新版本，Xray 分流资产仍使用安装目录自带 geo 数据；残留核心清理同时覆盖版本化核心路径。
+- 自动更新成功后自动重启正在运行的代理核心；新版 mihomo.exe 同时同步覆盖安装目录 `sidecar/mihomo.exe`（保留旧文件失败回退），使既有 Highest 权限的 TUN worker 任务无需改权限即可使用新核心；后台失败按 5/10 分钟退避重试（最多 3 次）后回到 6 小时周期。顶栏新增「核心更新」按钮，悬停显示当前 Xray / Mihomo 版本，手动执行返回已更新或已是最新提示。
+- 版本升至 0.4.10。`cargo test` 39/39（另 1 项真实核心冒烟 ignored，含新增核心资产选择与 SHA-256 单测）、`pnpm web:build`、`pnpm tauri build` 通过；NSIS `/S /D=D:\SoftWare\EX1\Package` 安装成功，安装版 `ProductVersion/FileVersion` 均为 0.4.10。
+- 真机实测：界面初始显示 `Xray v26.10.21 / Mihomo v1.19.33`；点击「核心更新」查出官方最新 `Xray v26.11.9`、`Mihomo v1.19.35`；R2 404、ghfast 403 后经 `gh-proxy.org` 下载 Xray 并在 25/50/75% 记录进度，校验官方 SHA-256 通过并解压安装（`xray version` 输出 26.11.9）；`ghfast.top` 下载 Mihomo 22,403,183 字节，校验 `802bfedf…` 通过并安装（`-v` 输出 Meta v1.19.35）；正在运行的代理核心自动重启为 `%APPDATA%\EX1\core-updates\xray\v26.11.9\xray.exe`，代理请求 HTTP 204；再次检查显示「核心已是最新：v26.11.9 / v1.19.35」。切换到更新后的 Mihomo 核心实测进程为 `%APPDATA%\EX1\core-updates\mihomo\v1.19.35\mihomo.exe`、代理 HTTP 204，随后恢复自动核心（Xray）。安装目录 `sidecar/mihomo.exe` 同步为 61,185,024 字节，使 TUN worker 继续使用该路径即可生效。
+- 安装包=`src-tauri/target/release/bundle/nsis/EX1_0.4.10_x64-setup.exe`，49,966,660 字节，SHA256 `6ad9159d6f1fb3413ab7bbf42693d1df2a2bdd7ddcc9a764f3a591fa6b76e9f1`；桌面副本=`D:\Leslie\Desktop\EX1_v0.4.10_x64-setup.exe`。
 ## v0.4.9 自动选择开关非阻塞优化
 
 - 用户反馈打开自动选择时界面卡顿一下。原实现 `set_auto_select(true)` 在命令内同步等待全量测速和必要的核心重启完成，前端 `busy=auto-select` 期间整页控件被禁用。

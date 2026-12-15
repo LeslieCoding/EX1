@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "ex1"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -816,6 +816,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2",
  "tauri",
  "tauri-build",
  "tokio",

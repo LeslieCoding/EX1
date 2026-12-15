@@ -24,6 +24,13 @@ interface UpdateInfo {
   available: boolean
 }
 
+interface CoreUpdateResult {
+  status: 'latest' | 'updated'
+  xray: string
+  mihomo: string
+  updated: string[]
+}
+
 type CorePreference = 'auto' | 'xray' | 'mihomo'
 type CoreKind = 'xray' | 'mihomo'
 
@@ -46,6 +53,8 @@ interface AppState {
   update: UpdateInfo | null
   running: boolean
   refreshing: boolean
+  xray_core_version: string
+  mihomo_core_version: string
   last_error: string | null
 }
 
@@ -83,6 +92,8 @@ const elements = {
   proxyPort: byId<HTMLInputElement>('proxy-port'),
   updateInterval: byId<HTMLSelectElement>('update-interval'),
   autoUpdateToggle: byId<HTMLInputElement>('auto-update-toggle'),
+  checkCoreUpdate: byId<HTMLButtonElement>('check-core-update'),
+  checkCoreUpdateLabel: byId<HTMLSpanElement>('check-core-update-label'),
   checkUpdate: byId<HTMLButtonElement>('check-update'),
   checkUpdateLabel: byId<HTMLSpanElement>('check-update-label'),
   autoLockNote: byId<HTMLDivElement>('auto-lock-note'),
@@ -399,6 +410,14 @@ function renderConnection(): void {
   elements.updateInterval.disabled = !canInteract()
   elements.autoUpdateToggle.checked = state?.auto_update ?? false
   elements.autoUpdateToggle.disabled = !canInteract()
+
+  const coreUpdating = busy === 'core-update'
+  elements.checkCoreUpdate.disabled = !canInteract() || coreUpdating
+  elements.checkCoreUpdate.classList.toggle('is-busy', coreUpdating)
+  elements.checkCoreUpdateLabel.textContent = coreUpdating ? '核心更新中…' : '核心更新'
+  elements.checkCoreUpdate.title = state
+    ? `当前核心：Xray ${state.xray_core_version} / Mihomo ${state.mihomo_core_version}`
+    : '检查并更新 Xray / Mihomo 官方核心'
 
   const update = state?.update ?? null
   const checking = busy === 'update-check'
@@ -729,6 +748,29 @@ elements.updateInterval.addEventListener('change', () => {
 elements.autoUpdateToggle.addEventListener('change', () => {
   const enabled = elements.autoUpdateToggle.checked
   void runCommand('auto-update', 'set_auto_update', { enabled }, enabled ? '自动更新已开启' : '自动更新已关闭')
+})
+
+elements.checkCoreUpdate.addEventListener('click', async () => {
+  if (!canInteract()) return
+  busy = 'core-update'
+  localError = null
+  stateRequestId += 1
+  stateLoading = false
+  render()
+  try {
+    const result = await invoke<CoreUpdateResult>('check_core_update')
+    if (result.updated?.length) {
+      showToast(`核心已更新并重载：${result.updated.join('、')}`)
+    } else {
+      showToast(`核心已是最新：${result.xray} / ${result.mihomo}`)
+    }
+  } catch (error) {
+    showError(`核心更新失败：${formatError(error)}`)
+  } finally {
+    busy = null
+    render()
+    void loadState(true)
+  }
 })
 
 elements.checkUpdate.addEventListener('click', () => {
