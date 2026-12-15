@@ -1645,3 +1645,59 @@ p {
     transform: rotate(360deg);
   }
 }
+
+.diagnostics-card {
+  margin-top: 16px;
+  padding: 14px 18px;
+}
+
+.diagnostics-card summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink);
+  list-style: none;
+}
+
+.diagnostics-card summary::-webkit-details-marker {
+  display: none;
+}
+
+.diagnostics-card summary::after {
+  content: '展开';
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.diagnostics-card details[open] summary::after {
+  content: '收起';
+}
+
+.diagnostics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px 18px;
+  margin-top: 14px;
+}
+
+.diagnostics-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.diagnostics-grid span {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.diagnostics-grid strong {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}

@@ -188,6 +188,12 @@ pub struct RuntimeState {
     active_port: Option<u16>,
     active_tun: bool,
     child: Option<Child>,
+    pub switch_decider: crate::quality::SwitchDecider,
+    pub connection_reason: Option<String>,
+    pub last_switch_reason: Option<String>,
+    pub last_check_at: Option<i64>,
+    pub consecutive_failures: u32,
+    pub recovery_attempts: u32,
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -227,6 +233,12 @@ impl RuntimeState {
             active_port: None,
             active_tun: false,
             child: None,
+            switch_decider: crate::quality::SwitchDecider::default(),
+            connection_reason: None,
+            last_switch_reason: None,
+            last_check_at: None,
+            consecutive_failures: 0,
+            recovery_attempts: 0,
         };
         if migrated {
             crate::logging::info("旧版默认订阅更新间隔已一次性迁移为 15 分钟");
@@ -265,7 +277,65 @@ impl RuntimeState {
             self.active_core,
         );
         public.refreshing = self.refreshing;
+        public.diagnostics = self.diagnostics();
         public
+    }
+
+    pub fn diagnostics(&self) -> crate::models::DiagnosticsSnapshot {
+        let now = crate::quality::now_ms();
+        let namespace = self
+            .persisted
+            .current_subscription
+            .as_deref()
+            .unwrap_or("");
+        let current_id = self
+            .current_node()
+            .ok()
+            .map(|node| crate::quality::stable_node_id(namespace, &node));
+        let connection_state = if self.running {
+            if self.consecutive_failures >= 2 {
+                "degraded"
+            } else {
+                "connected"
+            }
+        } else if self.persisted.proxy_enabled {
+            if self.recovery_attempts > 0 {
+                "recovering"
+            } else {
+                "failed"
+            }
+        } else {
+            "stopped"
+        };
+        crate::models::DiagnosticsSnapshot {
+            connection_state: connection_state.to_owned(),
+            reason: self
+                .connection_reason
+                .clone()
+                .or_else(|| self.last_error.clone()),
+            last_switch_reason: self.last_switch_reason.clone(),
+            last_check_at: self.last_check_at,
+            consecutive_failures: self.consecutive_failures,
+            recovery_attempts: self.recovery_attempts,
+            current_node_id: current_id.clone(),
+            strategy: self.persisted.selection_strategy,
+            quality: current_id.and_then(|id| {
+                self.persisted
+                    .quality
+                    .get(&id)
+                    .map(|samples| samples.score(now))
+            }),
+        }
+    }
+
+    pub fn core_exited(&mut self) -> bool {
+        if !self.persisted.proxy_enabled || !self.running {
+            return false;
+        }
+        match self.child.as_mut() {
+            Some(child) => !matches!(child.try_wait(), Ok(None)),
+            None => true,
+        }
     }
 
     pub fn current_node(&self) -> Result<Node> {

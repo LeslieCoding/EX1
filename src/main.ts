@@ -34,6 +34,31 @@ interface CoreUpdateResult {
 
 type CorePreference = 'auto' | 'xray' | 'mihomo'
 type CoreKind = 'xray' | 'mihomo'
+type SelectionStrategy = 'latency' | 'stable' | 'quality'
+
+interface QualityScore {
+  total: number | null
+  confidence: number
+  success_rate: number | null
+  latency_p50_ms: number | null
+  latency_p95_ms: number | null
+  jitter_ms: number | null
+  throughput_mbps: number | null
+  stability: number | null
+  samples: number
+}
+
+interface DiagnosticsSnapshot {
+  connection_state: string
+  reason: string | null
+  last_switch_reason: string | null
+  last_check_at: number | null
+  consecutive_failures: number
+  recovery_attempts: number
+  current_node_id: string | null
+  strategy: SelectionStrategy
+  quality: QualityScore | null
+}
 
 interface AppState {
   subscriptions: Subscription[]
@@ -50,6 +75,8 @@ interface AppState {
   update_interval_min: number
   auto_update: boolean
   core_preference: CorePreference
+  selection_strategy: SelectionStrategy
+  diagnostics: DiagnosticsSnapshot | null
   active_core: CoreKind | null
   update: UpdateInfo | null
   running: boolean
@@ -89,7 +116,20 @@ const elements = {
   silentStartToggle: byId<HTMLInputElement>('silent-start-toggle'),
   tunToggle: byId<HTMLInputElement>('tun-toggle'),
   coreSelect: byId<HTMLSelectElement>('core-select'),
+  strategySelect: byId<HTMLSelectElement>('strategy-select'),
   coreStatus: byId<HTMLElement>('core-status'),
+  diagnosticsSummary: byId<HTMLSpanElement>('diagnostics-summary'),
+  diagState: byId<HTMLElement>('diag-state'),
+  diagReason: byId<HTMLElement>('diag-reason'),
+  diagSwitch: byId<HTMLElement>('diag-switch'),
+  diagNodeId: byId<HTMLElement>('diag-node-id'),
+  diagScore: byId<HTMLElement>('diag-score'),
+  diagConfidence: byId<HTMLElement>('diag-confidence'),
+  diagSuccess: byId<HTMLElement>('diag-success'),
+  diagLatency: byId<HTMLElement>('diag-latency'),
+  diagJitter: byId<HTMLElement>('diag-jitter'),
+  diagFailures: byId<HTMLElement>('diag-failures'),
+  diagChecked: byId<HTMLElement>('diag-checked'),
   proxyPort: byId<HTMLInputElement>('proxy-port'),
   updateInterval: byId<HTMLSelectElement>('update-interval'),
   autoUpdateToggle: byId<HTMLInputElement>('auto-update-toggle'),
@@ -393,6 +433,8 @@ function renderConnection(): void {
   elements.coreStatus.classList.toggle('is-active', Boolean(state?.running))
   elements.coreSelect.value = state?.core_preference ?? 'auto'
   elements.coreSelect.disabled = !canInteract()
+  elements.strategySelect.value = state?.selection_strategy ?? 'latency'
+  elements.strategySelect.disabled = !canInteract()
 
   elements.autoSelectToggle.checked = pendingAutoSelect ?? state?.auto_select ?? false
   elements.autoSelectToggle.disabled = !canInteract() || pendingAutoSelect !== null
@@ -630,6 +672,65 @@ function renderActions(): void {
         : '重新测速并切换到延迟最低的节点'
 }
 
+function strategyLabel(strategy: SelectionStrategy | undefined): string {
+  if (strategy === 'stable') return '稳定优先'
+  if (strategy === 'quality') return '综合质量'
+  return '最低延迟'
+}
+
+function connectionStateLabel(value: string | undefined): string {
+  switch (value) {
+    case 'connected': return '已连接'
+    case 'degraded': return '连接降级'
+    case 'recovering': return '正在自愈'
+    case 'failed': return '连接失败'
+    case 'stopped': return '未连接'
+    default: return value || '未知'
+  }
+}
+
+function formatTimestamp(value: number | null | undefined): string {
+  if (value === null || value === undefined) return '未知'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '未知' : date.toLocaleString()
+}
+
+function formatMetric(value: number | null | undefined, digits: number, unit: string): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '未知'
+  return `${value.toFixed(digits)}${unit}`
+}
+
+function renderDiagnostics(): void {
+  const diagnostics = appState?.diagnostics ?? null
+  const quality = diagnostics?.quality ?? null
+  elements.diagnosticsSummary.textContent = diagnostics
+    ? `${connectionStateLabel(diagnostics.connection_state)} · 策略：${strategyLabel(diagnostics.strategy)}`
+    : '—'
+  elements.diagState.textContent = connectionStateLabel(diagnostics?.connection_state)
+  elements.diagReason.textContent = diagnostics?.reason || '无'
+  elements.diagSwitch.textContent = diagnostics?.last_switch_reason || '尚无切换记录'
+  elements.diagNodeId.textContent = diagnostics?.current_node_id || '未知'
+  elements.diagScore.textContent = quality?.total === null || quality?.total === undefined
+    ? '未知'
+    : `${quality.total.toFixed(1)} 分`
+  elements.diagConfidence.textContent = quality
+    ? `${Math.round(quality.confidence * 100)}% / ${quality.samples} 次`
+    : '未知'
+  elements.diagSuccess.textContent = quality?.success_rate === null || quality?.success_rate === undefined
+    ? '未知'
+    : `${(quality.success_rate * 100).toFixed(1)}%`
+  elements.diagLatency.textContent = quality
+    ? `${formatMetric(quality.latency_p50_ms, 0, ' ms')} / ${formatMetric(quality.latency_p95_ms, 0, ' ms')}`
+    : '未知'
+  elements.diagJitter.textContent = quality
+    ? `${formatMetric(quality.jitter_ms, 0, ' ms')} / ${formatMetric(quality.throughput_mbps, 1, ' Mbps')}`
+    : '未知'
+  elements.diagFailures.textContent = diagnostics
+    ? `${diagnostics.consecutive_failures} 次 / ${diagnostics.recovery_attempts} 次`
+    : '—'
+  elements.diagChecked.textContent = formatTimestamp(diagnostics?.last_check_at)
+}
+
 function renderDialogState(): void {
   const addBusy = busy === 'add'
   elements.addName.disabled = busy !== null
@@ -652,6 +753,7 @@ function render(): void {
   renderSubscriptions()
   renderNodes()
   renderActions()
+  renderDiagnostics()
   renderDialogState()
 }
 
@@ -729,6 +831,11 @@ elements.coreSelect.addEventListener('change', () => {
   const preference = elements.coreSelect.value as CorePreference
   const label = preference === 'auto' ? '自动（按节点协议）' : preference === 'xray' ? 'Xray' : 'Mihomo'
   void runCommand('core', 'set_core_preference', { preference }, `代理核心已切换为 ${label}`)
+})
+
+elements.strategySelect.addEventListener('change', () => {
+  const strategy = elements.strategySelect.value as SelectionStrategy
+  void runCommand('strategy', 'set_selection_strategy', { strategy }, `选优策略已切换为 ${strategyLabel(strategy)}`)
 })
 
 elements.proxyPort.addEventListener('change', () => {

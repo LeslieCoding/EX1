@@ -1,6 +1,6 @@
 [package]
 name = "ex1"
-version = "0.4.11"
+version = "0.4.12"
 edition = "2024"
 description = "EX1 Xray desktop client"
 

@@ -100,13 +100,28 @@
                     <svg class="icon"><use href="#i-spark"></use></svg>
                     自动选择
                   </label>
-                  <p>优先使用延迟最低的节点</p>
+                  <p>按选优策略后台测速；关闭后仍可立即选优并手动选择</p>
                 </div>
                 <label class="switch">
                   <input id="auto-select-toggle" type="checkbox" role="switch" disabled />
                   <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
                   <span class="sr-only">自动选择最佳节点</span>
                 </label>
+              </div>
+
+              <div class="auto-select-row">
+                <div class="auto-select-copy">
+                  <label for="strategy-select">
+                    <svg class="icon"><use href="#i-spark"></use></svg>
+                    选优策略
+                  </label>
+                  <p>最低延迟 / 稳定优先 / 综合质量（稳定性、成功率、延迟、吞吐、抖动）</p>
+                </div>
+                <select id="strategy-select" class="interval-select core-select" disabled>
+                  <option value="latency" selected>最低延迟</option>
+                  <option value="stable">稳定优先</option>
+                  <option value="quality">综合质量</option>
+                </select>
               </div>
 
               <div class="card-divider"></div>
@@ -231,6 +246,28 @@
                 </div>
               </footer>
             </div>
+          </section>
+
+          <section class="card diagnostics-card" aria-labelledby="diagnostics-title">
+            <details id="diagnostics-details">
+              <summary id="diagnostics-title">
+                <span>诊断与自愈</span>
+                <span id="diagnostics-summary" class="count-label">—</span>
+              </summary>
+              <div class="diagnostics-grid">
+                <div><span>连接状态</span><strong id="diag-state">—</strong></div>
+                <div><span>状态原因</span><strong id="diag-reason">—</strong></div>
+                <div><span>最近切换</span><strong id="diag-switch">—</strong></div>
+                <div><span>节点标识</span><strong id="diag-node-id">—</strong></div>
+                <div><span>综合质量分</span><strong id="diag-score">未知</strong></div>
+                <div><span>置信度 / 样本</span><strong id="diag-confidence">未知</strong></div>
+                <div><span>成功率</span><strong id="diag-success">未知</strong></div>
+                <div><span>延迟 P50 / P95</span><strong id="diag-latency">未知</strong></div>
+                <div><span>抖动 / 吞吐</span><strong id="diag-jitter">未知</strong></div>
+                <div><span>连续失败 / 自愈</span><strong id="diag-failures">—</strong></div>
+                <div><span>最近检查</span><strong id="diag-checked">—</strong></div>
+              </div>
+            </details>
           </section>
         </div>
       </main>

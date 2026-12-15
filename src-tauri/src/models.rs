@@ -132,6 +132,10 @@ pub struct PersistedState {
     pub last_auto_update: Option<String>,
     #[serde(default)]
     pub core_preference: CorePreference,
+    #[serde(default)]
+    pub selection_strategy: crate::quality::SelectionStrategy,
+    #[serde(default)]
+    pub quality: std::collections::BTreeMap<String, crate::quality::NodeQuality>,
 }
 
 impl PersistedState {
@@ -171,8 +175,23 @@ impl Default for PersistedState {
             auto_update: true,
             last_auto_update: None,
             core_preference: CorePreference::Auto,
+            selection_strategy: crate::quality::SelectionStrategy::Latency,
+            quality: std::collections::BTreeMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct DiagnosticsSnapshot {
+    pub connection_state: String,
+    pub reason: Option<String>,
+    pub last_switch_reason: Option<String>,
+    pub last_check_at: Option<i64>,
+    pub consecutive_failures: u32,
+    pub recovery_attempts: u32,
+    pub current_node_id: Option<String>,
+    pub strategy: crate::quality::SelectionStrategy,
+    pub quality: Option<crate::quality::QualityScore>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -191,6 +210,8 @@ pub struct PublicState {
     pub update_interval_min: u64,
     pub auto_update: bool,
     pub core_preference: CorePreference,
+    pub selection_strategy: crate::quality::SelectionStrategy,
+    pub diagnostics: DiagnosticsSnapshot,
     pub active_core: Option<CoreKind>,
     pub update: Option<crate::update::UpdateInfo>,
     pub running: bool,
@@ -226,6 +247,11 @@ impl PublicState {
             update_interval_min: persisted.update_interval_min,
             auto_update: persisted.auto_update,
             core_preference: persisted.core_preference,
+            selection_strategy: persisted.selection_strategy,
+            diagnostics: DiagnosticsSnapshot {
+                strategy: persisted.selection_strategy,
+                ..DiagnosticsSnapshot::default()
+            },
             active_core,
             update,
             running,

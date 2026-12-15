@@ -7,6 +7,7 @@ mod core_update;
 mod logging;
 mod models;
 mod paths;
+mod quality;
 mod subscription;
 mod tray;
 
@@ -105,9 +106,7 @@ pub fn run() {
                 }
             });
             commands::spawn_background(shared_for_setup.clone());
-            #[cfg(not(target_os = "windows"))]
             commands::spawn_core_watchdog(shared_for_setup.clone());
-            #[cfg(not(target_os = "windows"))]
             commands::spawn_connectivity_watchdog(shared_for_setup.clone());
             commands::spawn_update_checker(shared_for_setup.clone());
             commands::spawn_core_update_checker(shared_for_setup);
@@ -130,6 +129,7 @@ pub fn run() {
             commands::select_node,
             commands::set_auto_select,
             commands::set_core_preference,
+            commands::set_selection_strategy,
             commands::set_proxy_enabled,
             commands::set_auto_start,
             commands::set_silent_start,

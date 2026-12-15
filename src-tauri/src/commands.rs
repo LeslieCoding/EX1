@@ -1,10 +1,11 @@
 use crate::{
     models::{CorePreference, Node, PublicState},
+    quality::{self, SelectionStrategy, SwitchDecision, SwitchPolicy},
     subscription::{fetch_many, fetch_nodes},
     system_proxy,
     xray::RuntimeState,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use std::{
     collections::VecDeque,
     sync::{Arc, OnceLock},
@@ -527,6 +528,32 @@ pub async fn set_core_preference(
 }
 
 #[tauri::command]
+pub async fn set_selection_strategy(
+    strategy: SelectionStrategy,
+    shared: tauri::State<'_, Shared>,
+) -> Result<PublicState, String> {
+    let result = async {
+        let mut state = shared.lock().await;
+        if state.persisted.selection_strategy != strategy {
+            state.persisted.selection_strategy = strategy;
+            state.switch_decider.reset_pending();
+            crate::logging::info(&format!("自动选择策略已切换为 {}", strategy_label(strategy)));
+        }
+        Ok(())
+    }
+    .await;
+    finish(&shared, result).await
+}
+
+fn strategy_label(strategy: SelectionStrategy) -> &'static str {
+    match strategy {
+        SelectionStrategy::Latency => "最低延迟",
+        SelectionStrategy::Stable => "稳定优先",
+        SelectionStrategy::Quality => "综合质量",
+    }
+}
+
+#[tauri::command]
 pub async fn set_proxy_enabled(
     enabled: bool,
     shared: tauri::State<'_, Shared>,
@@ -979,9 +1006,10 @@ async fn refresh_best_node_impl_with_restart(
         Ok(client) => client,
         Err(error) => return finish_refresh(&shared, Err(error.into())).await,
     };
+    let all_candidates = candidates.clone();
     let mut pending = VecDeque::from(candidates.into_iter().enumerate().collect::<Vec<_>>());
     let mut tasks = JoinSet::new();
-    let mut best: Option<(String, u32)> = None;
+    let mut measured_results: Vec<(Node, Option<u32>)> = Vec::new();
     let mut measured_count = 0;
     let mut logged_failures = 0;
     while !pending.is_empty() || !tasks.is_empty() {
@@ -999,14 +1027,14 @@ async fn refresh_best_node_impl_with_restart(
             match result {
                 Ok((name, Some(delay), _)) => {
                     measured_count += 1;
-                    if best
-                        .as_ref()
-                        .is_none_or(|(_, best_delay)| delay < *best_delay)
-                    {
-                        best = Some((name, delay));
+                    if let Some(node) = all_candidates.iter().find(|node| node.name == name) {
+                        measured_results.push((node.clone(), Some(delay)));
                     }
                 }
                 Ok((name, None, reason)) => {
+                    if let Some(node) = all_candidates.iter().find(|node| node.name == name) {
+                        measured_results.push((node.clone(), None));
+                    }
                     if logged_failures < 3 {
                         crate::logging::error(&format!(
                             "节点测速失败：{name}，{}",
@@ -1022,12 +1050,36 @@ async fn refresh_best_node_impl_with_restart(
     drop(probe);
 
     let result = async {
-        let Some((best_name, best_delay)) = best else {
+        let mut state = shared.lock().await;
+        let now = quality::now_ms();
+        let strategy = state.persisted.selection_strategy;
+        let successful: Vec<(Node, Option<u32>)> = measured_results
+            .iter()
+            .filter(|(_, delay)| delay.is_some())
+            .cloned()
+            .collect();
+        let choice = quality::choose_best(
+            strategy,
+            &successful,
+            &subscription_id,
+            &state.persisted.quality,
+            now,
+        )
+        .or_else(|| {
+            quality::choose_best(
+                SelectionStrategy::Latency,
+                &successful,
+                &subscription_id,
+                &state.persisted.quality,
+                now,
+            )
+        });
+        let Some((best_name, best_delay_opt, _)) = choice else {
             return Err(anyhow!(
                 "{candidate_count} 个境外节点测速均失败，保留当前节点"
             ));
         };
-        let mut state = shared.lock().await;
+        let best_delay = best_delay_opt.unwrap_or(0);
         let same_subscription =
             state.persisted.current_subscription.as_ref() == Some(&subscription_id);
         if !should_apply_best_node(
@@ -1054,8 +1106,105 @@ async fn refresh_best_node_impl_with_restart(
             crate::logging::info("最佳节点已在订阅刷新后移除，忽略过期结果");
             return Ok(());
         }
+        let current_name = state.persisted.current_node.clone().unwrap_or_default();
+        let current_node = state
+            .persisted
+            .subscriptions
+            .iter()
+            .find(|item| item.id == subscription_id)
+            .and_then(|subscription| {
+                subscription
+                    .nodes
+                    .iter()
+                    .find(|node| node.name == current_name)
+                    .cloned()
+            });
+        let current_delay = measured_results
+            .iter()
+            .find(|(node, _)| node.name == current_name)
+            .and_then(|(_, delay)| *delay);
+        let current_value = current_node.as_ref().and_then(|node| {
+            quality::candidate_value(
+                strategy,
+                node,
+                current_delay,
+                &subscription_id,
+                &state.persisted.quality,
+                now,
+            )
+        });
+        let best_node = successful
+            .iter()
+            .find(|(node, _)| node.name == best_name)
+            .map(|(node, _)| node.clone());
+        let best_value = best_node.as_ref().and_then(|node| {
+            quality::candidate_value(
+                strategy,
+                node,
+                Some(best_delay),
+                &subscription_id,
+                &state.persisted.quality,
+                now,
+            )
+        });
+        let current_healthy = current_delay.is_some();
+        let decision = state.switch_decider.evaluate(
+            SwitchPolicy::default(),
+            now,
+            &current_name,
+            current_value,
+            current_healthy,
+            &best_name,
+            best_value,
+            manual_refresh,
+        );
+        state.last_check_at = Some(now);
+        match decision {
+            SwitchDecision::Switch => {}
+            SwitchDecision::Confirm => {
+                let reason = format!(
+                    "候选节点 {best_name} 收益达到阈值，等待二次确认（策略：{}）",
+                    strategy_label(strategy)
+                );
+                crate::logging::info(&reason);
+                state.last_switch_reason = Some(reason);
+                return Ok(());
+            }
+            SwitchDecision::Cooldown => {
+                let reason = format!("刚切换过节点，处于驻留/冷却期，暂不切换到 {best_name}");
+                crate::logging::info(&reason);
+                state.last_switch_reason = Some(reason);
+                return Ok(());
+            }
+            SwitchDecision::Keep => {
+                crate::logging::info(&format!(
+                    "选优完成：保持当前节点 {current_name}（策略：{}）",
+                    strategy_label(strategy)
+                ));
+                state.last_switch_reason = Some(format!("保持当前节点 {current_name}"));
+                return Ok(());
+            }
+        }
         let changed = state.persisted.current_node.as_deref() != Some(best_name.as_str());
         state.persisted.current_node = Some(best_name.clone());
+        state.switch_decider.note_switch(now);
+        let switch_reason = if manual_refresh {
+            format!(
+                "立即选优切换到 {best_name}（{best_delay}ms，策略：{}）",
+                strategy_label(strategy)
+            )
+        } else if !current_healthy {
+            format!(
+                "当前节点不可用，自动切换到 {best_name}（{best_delay}ms，策略：{}）",
+                strategy_label(strategy)
+            )
+        } else {
+            format!(
+                "自动切换到更优节点 {best_name}（{best_delay}ms，策略：{}）",
+                strategy_label(strategy)
+            )
+        };
+        state.last_switch_reason = Some(switch_reason);
         if (changed || restart_after_refresh) && (state.running || state.persisted.proxy_enabled) {
             state.restart()?;
         }
@@ -1067,7 +1216,8 @@ async fn refresh_best_node_impl_with_restart(
             "自动选优完成"
         };
         crate::logging::info(&format!(
-            "{mode}：订阅={subscription_name}，最佳节点={best_name}，延迟={best_delay}ms，测速成功={measured_count}/{candidate_count}"
+            "{mode}：订阅={subscription_name}，最佳节点={best_name}，延迟={best_delay}ms，策略={}，测速成功={measured_count}/{candidate_count}",
+            strategy_label(strategy)
         ));
         Ok(())
     }
@@ -1147,6 +1297,27 @@ async fn measure_node(
     {
         current.delay = delay;
     }
+    let node_id = quality::stable_node_id(&subscription_id, &node);
+    let now = quality::now_ms();
+    let entry = state.persisted.quality.entry(node_id).or_default();
+    entry.record(quality::QualitySample {
+        at_ms: now,
+        success: delay.is_some(),
+        latency_ms: delay,
+        throughput_mbps: None,
+    });
+    entry.prune(now, 7 * 24);
+    if state.persisted.quality.len() > quality::MAX_TRACKED_NODES {
+        let oldest = state
+            .persisted
+            .quality
+            .iter()
+            .min_by_key(|(_, samples)| samples.samples.last().map(|sample| sample.at_ms).unwrap_or(0))
+            .map(|(key, _)| key.clone());
+        if let Some(key) = oldest {
+            state.persisted.quality.remove(&key);
+        }
+    }
     (name, delay, failure)
 }
 
@@ -1189,7 +1360,8 @@ pub fn spawn_background(shared: Shared) {
     });
 }
 
-#[cfg(not(target_os = "windows"))]
+const MAX_CORE_RECOVERY_ATTEMPTS: u32 = 5;
+
 pub fn spawn_core_watchdog(shared: Shared) {
     tokio::spawn(async move {
         loop {
@@ -1199,11 +1371,24 @@ pub fn spawn_core_watchdog(shared: Shared) {
                 if !state.core_exited() {
                     None
                 } else {
-                    crate::logging::error("代理核心已退出，正在自动恢复");
                     state.running = false;
-                    if let Err(error) = state.restart() {
-                        crate::logging::error(&format!("代理核心自动恢复失败：{error:#}"));
-                        state.last_error = Some(format!("代理核心自动恢复失败：{error:#}"));
+                    state.recovery_attempts = state.recovery_attempts.saturating_add(1);
+                    let reason = format!(
+                        "代理核心已退出，正在自动恢复（第 {}/{} 次）",
+                        state.recovery_attempts, MAX_CORE_RECOVERY_ATTEMPTS
+                    );
+                    crate::logging::error(&reason);
+                    state.connection_reason = Some(reason.clone());
+                    if state.recovery_attempts <= MAX_CORE_RECOVERY_ATTEMPTS {
+                        if let Err(error) = state.restart() {
+                            crate::logging::error(&format!("代理核心自动恢复失败：{error:#}"));
+                            state.last_error = Some(format!("代理核心自动恢复失败：{error:#}"));
+                        }
+                    } else {
+                        let message = "代理核心连续退出，已达到自动恢复上限，等待网络恢复后再试";
+                        crate::logging::error(message);
+                        state.last_error = Some(message.into());
+                        state.connection_reason = Some(message.into());
                     }
                     Some(state.public())
                 }
@@ -1215,20 +1400,20 @@ pub fn spawn_core_watchdog(shared: Shared) {
     });
 }
 
-#[cfg(not(target_os = "windows"))]
 struct ConnectivityState {
     failures: u32,
     last_recovery: Option<std::time::Instant>,
     last_full_check: Option<std::time::Instant>,
+    recovery_streak: u32,
 }
 
-#[cfg(not(target_os = "windows"))]
 impl ConnectivityState {
     fn new() -> Self {
         Self {
             failures: 0,
             last_recovery: None,
             last_full_check: Some(std::time::Instant::now()),
+            recovery_streak: 0,
         }
     }
 
@@ -1243,13 +1428,23 @@ impl ConnectivityState {
         {
             return false;
         }
+        if self.recovery_streak >= MAX_CORE_RECOVERY_ATTEMPTS {
+            return false;
+        }
         self.last_recovery = Some(now);
         self.failures = 0;
+        self.recovery_streak = self.recovery_streak.saturating_add(1);
         true
     }
 
     fn note_success(&mut self) {
         self.failures = 0;
+        self.recovery_streak = 0;
+    }
+
+    fn backoff_duration(&self) -> Duration {
+        let exponent = self.recovery_streak.saturating_sub(1).min(4);
+        Duration::from_secs((10u64 << exponent).min(300))
     }
 
     fn take_full_check_due(&mut self, now: std::time::Instant) -> bool {
@@ -1268,8 +1463,7 @@ impl ConnectivityState {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-async fn proxy_is_healthy(port: u16) -> bool {
+async fn proxy_probe_once(port: u16, url: &'static str) -> bool {
     let result = async {
         let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?;
         let client = reqwest::Client::builder()
@@ -1277,17 +1471,40 @@ async fn proxy_is_healthy(port: u16) -> bool {
             .proxy(proxy)
             .timeout(Duration::from_secs(5))
             .build()?;
-        let response = client
-            .get("https://www.gstatic.com/generate_204")
-            .send()
-            .await?;
-        Ok::<bool, reqwest::Error>(response.status() == reqwest::StatusCode::NO_CONTENT)
+        let response = client.get(url).send().await?;
+        Ok::<bool, reqwest::Error>(response.status().is_success())
     }
     .await;
     result.unwrap_or(false)
 }
 
-#[cfg(not(target_os = "windows"))]
+async fn proxy_is_healthy(port: u16) -> bool {
+    for url in [
+        "https://www.gstatic.com/generate_204",
+        "http://cp.cloudflare.com/generate_204",
+    ] {
+        if proxy_probe_once(port, url).await {
+            return true;
+        }
+    }
+    false
+}
+
+async fn physical_network_reachable() -> bool {
+    for address in ["1.1.1.1:443", "223.5.5.5:53"] {
+        if tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::TcpStream::connect(address),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn spawn_connectivity_watchdog(shared: Shared) {
     tokio::spawn(async move {
         let mut connectivity = ConnectivityState::new();
@@ -1306,17 +1523,90 @@ pub fn spawn_connectivity_watchdog(shared: Shared) {
                 connectivity.note_success();
                 continue;
             }
-            if proxy_is_healthy(port).await {
-                connectivity.note_success();
-                if auto_select && connectivity.take_full_check_due(std::time::Instant::now()) {
-                    crate::logging::info("开始每 2 分钟一次的独立节点选优");
-                    let _ = refresh_best_node_impl(&shared).await;
+            if !proxy_is_healthy(port).await {
+                if !physical_network_reachable().await {
+                    let mut state = shared.lock().await;
+                    state.last_check_at = Some(quality::now_ms());
+                    state.connection_reason = Some("物理网络不可用，跳过本轮代理探测".into());
+                    let public = state.public();
+                    drop(state);
+                    crate::xray::emit_state(&public);
+                    continue;
                 }
-            } else if connectivity.note_failure(std::time::Instant::now()) {
-                crate::logging::error("真实联网连续失败，立即刷新订阅并重新选优");
-                let _ = update_all_subscriptions_impl(&shared, true).await;
-                connectivity.mark_full_check();
-                tokio::time::sleep(RECOVERY_GRACE).await;
+                let failure_snapshot = {
+                    let mut state = shared.lock().await;
+                    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                    state.last_check_at = Some(quality::now_ms());
+                    state.connection_reason = Some(format!(
+                        "代理探测失败（连续 {} 次）",
+                        state.consecutive_failures
+                    ));
+                    (state.consecutive_failures, state.public())
+                };
+                crate::xray::emit_state(&failure_snapshot.1);
+                let now = std::time::Instant::now();
+                if connectivity.note_failure(now) {
+                    let attempt = connectivity.recovery_streak;
+                    {
+                        let mut state = shared.lock().await;
+                        state.recovery_attempts = attempt;
+                        state.connection_reason = Some(format!(
+                            "连续 {} 次探测失败，正在进行第 {attempt} 次分层自愈",
+                            failure_snapshot.0
+                        ));
+                        let public = state.public();
+                        drop(state);
+                        crate::xray::emit_state(&public);
+                    }
+                    crate::logging::error(&format!(
+                        "真实联网连续失败（{} 次），开始第 {attempt} 次分层自愈：刷新订阅并重新选优",
+                        failure_snapshot.0
+                    ));
+                    let _ = update_all_subscriptions_impl(&shared, true).await;
+                    if !proxy_is_healthy(port).await {
+                        let mut state = shared.lock().await;
+                        if state.running {
+                            crate::logging::error("订阅刷新后仍不可用，尝试重启代理核心");
+                            state.connection_reason =
+                                Some("订阅刷新后仍不可用，正在重启代理核心".into());
+                            let _ = state.stop();
+                            if let Err(error) = state.restart() {
+                                let message = format!("自愈重启核心失败：{error:#}");
+                                crate::logging::error(&message);
+                                state.last_error = Some(message.clone());
+                                state.connection_reason = Some(message);
+                            }
+                        }
+                        let public = state.public();
+                        drop(state);
+                        crate::xray::emit_state(&public);
+                    }
+                    connectivity.mark_full_check();
+                    let wait = RECOVERY_GRACE.max(connectivity.backoff_duration());
+                    crate::logging::info(&format!("分层自愈后进入退避等待 {} 秒", wait.as_secs()));
+                    tokio::time::sleep(wait).await;
+                }
+                continue;
+            }
+            connectivity.note_success();
+            let public = {
+                let mut state = shared.lock().await;
+                let changed = state.consecutive_failures != 0
+                    || state.connection_reason.is_some()
+                    || state.recovery_attempts != 0
+                    || state.last_check_at.is_none();
+                state.consecutive_failures = 0;
+                state.recovery_attempts = 0;
+                state.connection_reason = None;
+                state.last_check_at = Some(quality::now_ms());
+                changed.then(|| state.public())
+            };
+            if let Some(public) = public {
+                crate::xray::emit_state(&public);
+            }
+            if auto_select && connectivity.take_full_check_due(std::time::Instant::now()) {
+                crate::logging::info("开始每 2 分钟一次的独立节点选优");
+                let _ = refresh_best_node_impl(&shared).await;
             }
         }
     });
@@ -1325,11 +1615,10 @@ pub fn spawn_connectivity_watchdog(shared: Shared) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKGROUND_FULL_REFRESH_INTERVAL, RefreshAfterUpdate, clamp_update_interval,
+        BACKGROUND_FULL_REFRESH_INTERVAL, ConnectivityState, FAILURE_LIMIT, FULL_DELAY_INTERVAL,
+        MAX_CORE_RECOVERY_ATTEMPTS, RECOVERY_COOLDOWN, RefreshAfterUpdate, clamp_update_interval,
         full_refresh_due, should_apply_best_node, should_refresh_after_update, validate_proxy_port,
     };
-    #[cfg(not(target_os = "windows"))]
-    use super::{ConnectivityState, FULL_DELAY_INTERVAL, RECOVERY_COOLDOWN};
 
     #[test]
     fn manual_and_quiet_recovery_updates_keep_full_refresh_behavior() {
@@ -1448,7 +1737,6 @@ mod tests {
         assert_eq!(clamp_update_interval(10_000), 24 * 60);
     }
 
-    #[cfg(not(target_os = "windows"))]
     #[test]
     fn consecutive_outages_trigger_recovery_with_cooldown() {
         let mut state = ConnectivityState::new();
@@ -1461,7 +1749,32 @@ mod tests {
         assert!(!state.note_failure(now + RECOVERY_COOLDOWN));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn recovery_attempts_are_bounded_and_back_off() {
+        let mut state = ConnectivityState::new();
+        let mut now = std::time::Instant::now();
+        let trigger = |state: &mut ConnectivityState, now: std::time::Instant| {
+            for index in 0..FAILURE_LIMIT {
+                assert_eq!(state.note_failure(now), index + 1 == FAILURE_LIMIT);
+            }
+        };
+        trigger(&mut state, now);
+        assert_eq!(state.recovery_streak, 1);
+        assert_eq!(state.backoff_duration().as_secs(), 10);
+        for _ in 0..(MAX_CORE_RECOVERY_ATTEMPTS - 1) {
+            now += RECOVERY_COOLDOWN;
+            trigger(&mut state, now);
+        }
+        assert_eq!(state.recovery_streak, MAX_CORE_RECOVERY_ATTEMPTS);
+        assert_eq!(state.backoff_duration().as_secs(), 160);
+        now += RECOVERY_COOLDOWN;
+        for _ in 0..FAILURE_LIMIT {
+            assert!(!state.note_failure(now));
+        }
+        state.note_success();
+        assert_eq!(state.recovery_streak, 0);
+    }
+
     #[test]
     fn full_node_checks_use_an_independent_interval() {
         let mut state = ConnectivityState::new();

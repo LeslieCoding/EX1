@@ -90,7 +90,14 @@ pub struct RuntimeState {
     pub last_error: Option<String>,
     pub update: Option<crate::update::UpdateInfo>,
     pub refreshing: bool,
+    pub generation: u64,
     child: Option<Child>,
+    pub switch_decider: crate::quality::SwitchDecider,
+    pub connection_reason: Option<String>,
+    pub last_switch_reason: Option<String>,
+    pub last_check_at: Option<i64>,
+    pub consecutive_failures: u32,
+    pub recovery_attempts: u32,
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -123,8 +130,19 @@ impl RuntimeState {
             last_error: None,
             update: None,
             refreshing: false,
+            generation: 0,
             child: None,
+            switch_decider: crate::quality::SwitchDecider::default(),
+            connection_reason: None,
+            last_switch_reason: None,
+            last_check_at: None,
+            consecutive_failures: 0,
+            recovery_attempts: 0,
         }
+    }
+
+    pub fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn save(&self) -> Result<()> {
@@ -149,6 +167,39 @@ impl RuntimeState {
         let status = crate::system_proxy::status();
         public.system_proxy_enabled = status.enabled;
         public.system_proxy_address = status.address;
+        let now = crate::quality::now_ms();
+        let namespace = self
+            .persisted
+            .current_subscription
+            .as_deref()
+            .unwrap_or("");
+        let current_id = self
+            .current_node()
+            .ok()
+            .map(|node| crate::quality::stable_node_id(namespace, &node));
+        public.diagnostics = crate::models::DiagnosticsSnapshot {
+            connection_state: if self.running {
+                "connected"
+            } else if self.persisted.proxy_enabled {
+                "failed"
+            } else {
+                "stopped"
+            }
+            .into(),
+            reason: self.connection_reason.clone().or_else(|| self.last_error.clone()),
+            last_switch_reason: self.last_switch_reason.clone(),
+            last_check_at: self.last_check_at,
+            consecutive_failures: self.consecutive_failures,
+            recovery_attempts: self.recovery_attempts,
+            current_node_id: current_id.clone(),
+            strategy: self.persisted.selection_strategy,
+            quality: current_id.and_then(|id| {
+                self.persisted
+                    .quality
+                    .get(&id)
+                    .map(|samples| samples.score(now))
+            }),
+        };
         public
     }
 
