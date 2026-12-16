@@ -9,7 +9,10 @@ use std::{
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_FEED: &str = "https://upd.leslie-proxy.ccwu.cc/win/latest.json";
+const DEFAULT_FEEDS: [&str; 2] = [
+    "https://api.github.com/repos/LeslieCoding/EX1/releases/latest",
+    "https://upd.leslie-proxy.ccwu.cc/win/latest.json",
+];
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
@@ -43,12 +46,25 @@ struct Asset {
     size: u64,
 }
 
-fn feed_url() -> String {
-    std::env::var("EX1_UPDATE_FEED")
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_FEED.to_owned())
+fn feed_urls() -> Vec<String> {
+    if let Ok(value) = std::env::var("EX1_UPDATE_FEED") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return vec![trimmed.to_owned()];
+        }
+    }
+    DEFAULT_FEEDS.iter().map(|feed| (*feed).to_owned()).collect()
+}
+
+fn download_candidates(url: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    if url.starts_with("https://github.com/") {
+        urls.push(format!("https://gh-proxy.com/{url}"));
+        urls.push(format!("https://ghfast.top/{url}"));
+    }
+    urls.push(url.to_owned());
+    urls.dedup();
+    urls
 }
 
 fn http_client(seconds: u64, use_proxy: bool) -> Result<reqwest::Client> {
@@ -79,27 +95,40 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 
 async fn fetch_release() -> Result<Release> {
     let mut last_error: Option<anyhow::Error> = None;
-    for use_proxy in [false, true] {
-        let client = http_client(20, use_proxy)?;
-        let chain = if use_proxy { "系统代理" } else { "直连" };
-        match client
-            .get(feed_url())
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => {
-                crate::logging::info(&format!("更新检查链路：{chain}"));
-                return response.json::<Release>().await.context("解析更新信息失败");
-            }
-            Ok(response) => {
-                last_error = Some(anyhow::anyhow!(
-                    "{chain}更新服务器返回 {}",
-                    response.status().as_u16()
-                ));
-            }
-            Err(error) => {
-                last_error = Some(anyhow::Error::new(error).context(format!("{chain}检查更新失败")));
+    for feed in feed_urls() {
+        for use_proxy in [false, true] {
+            let client = http_client(20, use_proxy)?;
+            let chain = if use_proxy { "系统代理" } else { "直连" };
+            match client
+                .get(&feed)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await
+            {
+                Ok(response) if response.status().is_success() => {
+                    match response.json::<Release>().await {
+                        Ok(release) => {
+                            crate::logging::info(&format!("更新检查链路：{chain} {feed}"));
+                            return Ok(release);
+                        }
+                        Err(error) => {
+                            last_error = Some(
+                                anyhow::Error::new(error).context(format!("解析更新信息失败：{feed}")),
+                            );
+                        }
+                    }
+                }
+                Ok(response) => {
+                    last_error = Some(anyhow::anyhow!(
+                        "{chain}更新服务器返回 {}（{feed}）",
+                        response.status().as_u16()
+                    ));
+                }
+                Err(error) => {
+                    last_error = Some(
+                        anyhow::Error::new(error).context(format!("{chain}检查更新失败（{feed}）")),
+                    );
+                }
             }
         }
     }
@@ -185,56 +214,76 @@ pub async fn download(url: &str, expected_sha256: &str, expected_size: u64) -> R
     if !url.starts_with("https://") && !url.starts_with("http://") {
         bail!("更新包地址协议无效");
     }
-    let client = http_client(600, true)?;
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .context("下载更新包失败")?
-        .error_for_status()
-        .context("下载更新包失败")?;
-    if let Some(length) = response.content_length()
-        && length > 200 * 1024 * 1024
-    {
-        bail!("更新包超过大小上限：{length} 字节");
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("读取更新包失败")? {
-        if bytes.len().saturating_add(chunk.len()) > 200 * 1024 * 1024 {
-            bail!("更新包超过 200 MB 上限，已停止下载");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    if bytes.len() < 1_000_000 {
-        bail!("更新包大小异常：{} 字节", bytes.len());
-    }
-    if expected_size > 0 && bytes.len() as u64 != expected_size {
-        bail!(
-            "更新包大小与发布清单不一致：{} / {}",
-            bytes.len(),
-            expected_size
-        );
-    }
-    let digest: String = {
-        use sha2::{Digest, Sha256};
-        let hash = Sha256::digest(&bytes);
-        hash.iter().map(|byte| format!("{byte:02x}")).collect()
-    };
     if expected_sha256.is_empty() {
         crate::logging::error("更新源未提供 SHA-256 摘要，已拒绝自动安装未校验的更新包");
         bail!("更新清单缺少 SHA-256 摘要，无法验证更新包完整性");
     }
-    if !digest.eq_ignore_ascii_case(expected_sha256) {
-        bail!("更新包 SHA-256 校验失败");
+    let client = http_client(600, true)?;
+    let mut last_error: Option<anyhow::Error> = None;
+    for candidate in download_candidates(url) {
+        let attempt: Result<Vec<u8>> = async {
+            let mut response = client
+                .get(&candidate)
+                .send()
+                .await
+                .with_context(|| format!("下载更新包失败：{candidate}"))?
+                .error_for_status()
+                .with_context(|| format!("下载更新包失败：{candidate}"))?;
+            if let Some(length) = response.content_length()
+                && length > 200 * 1024 * 1024
+            {
+                bail!("更新包超过大小上限：{length} 字节");
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .with_context(|| format!("读取更新包失败：{candidate}"))?
+            {
+                if bytes.len().saturating_add(chunk.len()) > 200 * 1024 * 1024 {
+                    bail!("更新包超过 200 MB 上限，已停止下载");
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() < 1_000_000 {
+                bail!("更新包大小异常：{} 字节", bytes.len());
+            }
+            if expected_size > 0 && bytes.len() as u64 != expected_size {
+                bail!(
+                    "更新包大小与发布清单不一致：{} / {}",
+                    bytes.len(),
+                    expected_size
+                );
+            }
+            let digest: String = {
+                use sha2::{Digest, Sha256};
+                let hash = Sha256::digest(&bytes);
+                hash.iter().map(|byte| format!("{byte:02x}")).collect()
+            };
+            if !digest.eq_ignore_ascii_case(expected_sha256) {
+                bail!("更新包 SHA-256 校验失败");
+            }
+            Ok(bytes)
+        }
+        .await;
+        match attempt {
+            Ok(bytes) => {
+                let path = std::env::temp_dir().join("EX1-update-setup.exe");
+                fs::write(&path, &bytes)?;
+                crate::logging::info(&format!(
+                    "更新包已下载并校验：{}（{} 字节，SHA-256 {expected_sha256}，来源 {candidate}）",
+                    path.to_string_lossy(),
+                    bytes.len()
+                ));
+                return Ok(path);
+            }
+            Err(error) => {
+                crate::logging::error(&format!("更新包下载源失败：{error:#}"));
+                last_error = Some(error);
+            }
+        }
     }
-    let path = std::env::temp_dir().join("EX1-update-setup.exe");
-    fs::write(&path, &bytes)?;
-    crate::logging::info(&format!(
-        "更新包已下载并校验：{}（{} 字节，SHA-256 {digest}）",
-        path.to_string_lossy(),
-        bytes.len()
-    ));
-    Ok(path)
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("下载更新包失败")))
 }
 
 pub fn pending_file() -> PathBuf {
@@ -359,6 +408,18 @@ mod tests {
         assert_eq!(parse_version("0.4.0"), (0, 4, 0));
         assert_eq!(parse_version("1.2.3-beta.1"), (1, 2, 3));
         assert_eq!(parse_version("garbage"), (0, 0, 0));
+    }
+
+    #[test]
+    fn download_candidates_prefer_mirrors_for_github() {
+        let urls = super::download_candidates(
+            "https://github.com/LeslieCoding/EX1/releases/download/v0.4.14/EX1_0.4.14_x64-setup.exe",
+        );
+        assert_eq!(urls.len(), 3);
+        assert!(urls[0].starts_with("https://gh-proxy.com/https://github.com/"));
+        assert!(urls[1].starts_with("https://ghfast.top/https://github.com/"));
+        assert!(urls[2].starts_with("https://github.com/"));
+        assert_eq!(super::download_candidates("https://upd.leslie-proxy.ccwu.cc/win/v0.4.14").len(), 1);
     }
 
     #[test]
