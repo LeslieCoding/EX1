@@ -315,6 +315,7 @@ pub fn is_mainland_china_node_name(name: &str) -> bool {
         "中国",
         "国内",
         "大陆",
+        "回国",
         "电信",
         "联通",
         "移动",
@@ -362,12 +363,37 @@ pub fn is_mainland_china_node_name(name: &str) -> bool {
         "海口",
     ];
     let normalized = name.to_lowercase();
-    let cloudflare_optimized = (normalized.starts_with("cf") || normalized.contains("cloudflare"))
-        && normalized.contains("优选");
+    let location_name = normalized.replace("国内官网", "").replace("中国官网", "");
+    const OVERSEAS_MARKERS: &[&str] = &[
+        "香港",
+        "澳门",
+        "澳門",
+        "台湾",
+        "台灣",
+        "taiwan",
+        "macau",
+        "macao",
+        "hong kong",
+        "hongkong",
+    ];
+    if OVERSEAS_MARKERS
+        .iter()
+        .any(|marker| location_name.contains(marker))
+    {
+        return false;
+    }
+    if location_name
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|token| token == "hk" || token == "tw")
+    {
+        return false;
+    }
+    let cloudflare_optimized = (location_name.starts_with("cf")
+        || location_name.contains("cloudflare"))
+        && location_name.contains("优选");
     if cloudflare_optimized {
         return false;
     }
-    let location_name = normalized.replace("国内官网", "").replace("中国官网", "");
     location_name.contains("china")
         || location_name.contains("mainland")
         || location_name.contains("🇨🇳")
@@ -569,5 +595,10 @@ mod tests {
             "🇸🇬 SG新加坡-01-国内官网：ktm.ooo"
         ));
         assert!(!is_mainland_china_node_name("美国 CN2 GIA"));
+        assert!(!is_mainland_china_node_name("🇨🇳 TW台湾-01"));
+        assert!(!is_mainland_china_node_name("🇨🇳 TW台湾-02"));
+        assert!(!is_mainland_china_node_name("🇨🇳 中国香港"));
+        assert!(is_mainland_china_node_name("回国线路"));
+        assert!(is_mainland_china_node_name("🇨🇳 回国 上海"));
     }
 }
