@@ -13,6 +13,7 @@
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
       <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5" /><path d="M6.1 8a7 7 0 0 1 11.4-1.8L20 8.5M4 15.5 6.5 18A7 7 0 0 0 17.9 16" /></symbol>
       <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 11v5M14 11v5" /></symbol>
+      <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4Z" /><path d="m13.5 6.5 4 4" /></symbol>
       <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9" /><path d="M6.3 6.3a8 8 0 1 0 11.4 0" /></symbol>
       <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7" /></symbol>
       <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" /></symbol>
@@ -325,6 +326,38 @@
           <button id="confirm-add" class="button primary" type="submit">
             <svg class="icon"><use href="#i-plus"></use></svg>
             <span id="confirm-add-label">添加订阅</span>
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="edit-dialog" class="dialog" aria-labelledby="edit-dialog-title">
+      <form id="edit-subscription-form" novalidate>
+        <div class="dialog-header">
+          <div>
+            <span class="eyebrow">EDIT SUBSCRIPTION</span>
+            <h2 id="edit-dialog-title">编辑订阅</h2>
+          </div>
+          <button class="icon-button dialog-close" type="button" data-close-dialog="edit-dialog" aria-label="关闭">
+            <svg class="icon"><use href="#i-close"></use></svg>
+          </button>
+        </div>
+        <p class="dialog-description">修改订阅名称或订阅地址；地址变化时会按新地址获取节点，获取失败将保留原订阅。</p>
+        <div class="form-field">
+          <label for="edit-subscription-name">订阅名称</label>
+          <input id="edit-subscription-name" name="name" type="text" placeholder="例如：我的订阅" maxlength="80" autocomplete="off" required />
+        </div>
+        <div class="form-field">
+          <label for="edit-subscription-url">订阅地址</label>
+          <input id="edit-subscription-url" name="url" type="url" placeholder="https://example.com/subscribe" autocomplete="off" spellcheck="false" required />
+          <span class="field-hint">仅支持 http:// 或 https:// 地址</span>
+        </div>
+        <div id="edit-form-error" class="form-error" role="alert" hidden></div>
+        <div class="dialog-actions">
+          <button class="button secondary" type="button" data-close-dialog="edit-dialog">取消</button>
+          <button id="confirm-edit" class="button primary" type="submit">
+            <svg class="icon"><use href="#i-edit"></use></svg>
+            <span id="confirm-edit-label">保存修改</span>
           </button>
         </div>
       </form>

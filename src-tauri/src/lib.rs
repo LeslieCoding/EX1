@@ -130,6 +130,7 @@ pub fn run() {
             commands::get_state,
             commands::add_subscription,
             commands::delete_subscription,
+            commands::edit_subscription,
             commands::select_subscription,
             commands::update_subscription,
             commands::update_all_subscriptions,

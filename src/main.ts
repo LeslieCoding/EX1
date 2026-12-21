@@ -179,6 +179,13 @@ const elements = {
   addFormError: byId<HTMLDivElement>('add-form-error'),
   confirmAdd: byId<HTMLButtonElement>('confirm-add'),
   confirmAddLabel: byId<HTMLSpanElement>('confirm-add-label'),
+  editDialog: byId<HTMLDialogElement>('edit-dialog'),
+  editForm: byId<HTMLFormElement>('edit-subscription-form'),
+  editName: byId<HTMLInputElement>('edit-subscription-name'),
+  editUrl: byId<HTMLInputElement>('edit-subscription-url'),
+  editFormError: byId<HTMLDivElement>('edit-form-error'),
+  confirmEdit: byId<HTMLButtonElement>('confirm-edit'),
+  confirmEditLabel: byId<HTMLSpanElement>('confirm-edit-label'),
   deleteDialog: byId<HTMLDialogElement>('delete-dialog'),
   deleteSubscriptionName: byId<HTMLElement>('delete-subscription-name'),
   confirmDelete: byId<HTMLButtonElement>('confirm-delete'),
@@ -195,6 +202,7 @@ let localError: string | null = null
 let localErrorTitle = '操作未完成'
 let dismissedBackendError: string | null = null
 let pendingDeleteId: string | null = null
+let pendingEditId: string | null = null
 let toastTimer: number | undefined
 
 function currentSubscription(): Subscription | null {
@@ -305,6 +313,7 @@ async function runCommand(
   stateRequestId += 1
   stateLoading = false
   if (operation === 'add') setAddFormError(null)
+  if (operation === 'edit') setEditFormError(null)
   render()
   try {
     const nextState = args === undefined
@@ -319,6 +328,7 @@ async function runCommand(
     const message = formatError(error)
     showError(message)
     if (operation === 'add') setAddFormError(message)
+    if (operation === 'edit') setEditFormError(message)
     return null
   } finally {
     busy = null
@@ -561,6 +571,12 @@ function renderSubscriptions(): void {
 
     const actions = document.createElement('div')
     actions.className = 'subscription-actions'
+    const edit = createButton('', 'edit-subscription')
+    edit.dataset.id = subscription.id
+    edit.disabled = !canInteract()
+    edit.setAttribute('aria-label', `编辑订阅 ${subscription.name}`)
+    edit.title = '编辑订阅'
+    edit.append(createIcon('i-edit'))
     const update = createButton('', 'update-subscription')
     update.dataset.id = subscription.id
     update.disabled = !canInteract()
@@ -574,7 +590,7 @@ function renderSubscriptions(): void {
     remove.setAttribute('aria-label', `删除订阅 ${subscription.name}`)
     remove.title = '删除订阅'
     remove.append(createIcon('i-trash'))
-    actions.append(update, remove)
+    actions.append(edit, update, remove)
     item.append(select, actions)
     fragment.append(item)
   }
@@ -799,6 +815,12 @@ function renderDialogState(): void {
   elements.confirmAdd.disabled = busy !== null
   elements.confirmAdd.classList.toggle('is-loading', addBusy)
   elements.confirmAddLabel.textContent = addBusy ? '正在添加…' : '添加订阅'
+  const editBusy = busy === 'edit'
+  elements.editName.disabled = busy !== null
+  elements.editUrl.disabled = busy !== null
+  elements.confirmEdit.disabled = busy !== null
+  elements.confirmEdit.classList.toggle('is-loading', editBusy)
+  elements.confirmEditLabel.textContent = editBusy ? '正在保存…' : '保存修改'
   elements.confirmDelete.disabled = busy !== null
   elements.confirmDelete.classList.toggle('is-loading', busy === 'delete')
   elements.confirmDeleteLabel.textContent = busy === 'delete' ? '正在删除…' : '删除订阅'
@@ -830,12 +852,29 @@ function setAddFormError(message: string | null): void {
   elements.addFormError.textContent = message ?? ''
 }
 
+function setEditFormError(message: string | null): void {
+  elements.editFormError.hidden = message === null
+  elements.editFormError.textContent = message ?? ''
+}
+
 function openAddDialog(): void {
   if (!canInteract()) return
   elements.addForm.reset()
   setAddFormError(null)
   elements.addDialog.showModal()
   window.setTimeout(() => elements.addName.focus(), 0)
+}
+
+function openEditDialog(id: string): void {
+  if (!canInteract() || !appState) return
+  const subscription = appState.subscriptions.find((item) => item.id === id)
+  if (!subscription) return
+  pendingEditId = id
+  elements.editName.value = subscription.name
+  elements.editUrl.value = subscription.url
+  setEditFormError(null)
+  elements.editDialog.showModal()
+  window.setTimeout(() => elements.editName.focus(), 0)
 }
 
 function openDeleteDialog(id: string): void {
@@ -1008,6 +1047,8 @@ elements.subscriptionList.addEventListener('click', (event) => {
   if (!subscription) return
   if (action === 'select-subscription') {
     void runCommand(`subscription:${id}`, 'select_subscription', { id }, `已选择订阅「${subscription.name}」`)
+  } else if (action === 'edit-subscription') {
+    openEditDialog(id)
   } else if (action === 'update-subscription') {
     void runCommand(`update:${id}`, 'update_subscription', { id }, `订阅「${subscription.name}」已更新`)
   } else if (action === 'delete-subscription') {
@@ -1061,6 +1102,41 @@ elements.addForm.addEventListener('submit', (event) => {
   })
 })
 
+elements.editForm.addEventListener('submit', (event) => {
+  event.preventDefault()
+  if (busy !== null || !pendingEditId) return
+  const id = pendingEditId
+  const name = elements.editName.value.trim()
+  const url = elements.editUrl.value.trim()
+  if (!name) {
+    setEditFormError('请输入订阅名称。')
+    elements.editName.focus()
+    return
+  }
+  if (!url) {
+    setEditFormError('请输入订阅地址。')
+    elements.editUrl.focus()
+    return
+  }
+  try {
+    const parsedUrl = new URL(url)
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') throw new Error('protocol')
+  } catch {
+    setEditFormError('订阅地址无效，请输入完整的 http:// 或 https:// 地址。')
+    elements.editUrl.focus()
+    return
+  }
+  void runCommand('edit', 'edit_subscription', { id, name, url }, `订阅「${name}」已更新`).then((result) => {
+    if (!result) return
+    if (result.last_error) {
+      setEditFormError(result.last_error)
+      return
+    }
+    pendingEditId = null
+    elements.editDialog.close()
+  })
+})
+
 elements.confirmDelete.addEventListener('click', () => {
   if (!pendingDeleteId || busy !== null || !appState) return
   const id = pendingDeleteId
@@ -1091,7 +1167,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-close-dialog]').forEach((but
   button.addEventListener('click', () => closeDialog(button.dataset.closeDialog ?? ''))
 })
 
-for (const dialog of [elements.addDialog, elements.deleteDialog]) {
+for (const dialog of [elements.addDialog, elements.editDialog, elements.deleteDialog]) {
   dialog.addEventListener('cancel', (event) => {
     if (busy !== null) event.preventDefault()
   })
@@ -1099,6 +1175,10 @@ for (const dialog of [elements.addDialog, elements.deleteDialog]) {
 
 for (const input of [elements.addName, elements.addUrl]) {
   input.addEventListener('input', () => setAddFormError(null))
+}
+
+for (const input of [elements.editName, elements.editUrl]) {
+  input.addEventListener('input', () => setEditFormError(null))
 }
 
 window.addEventListener('focus', () => {

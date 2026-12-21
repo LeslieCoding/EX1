@@ -264,6 +264,101 @@ pub async fn delete_subscription(
     finish(&shared, result).await
 }
 
+fn normalize_subscription_edit(name: &str, url: &str) -> Result<(String, String)> {
+    let url = url.trim();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(anyhow!("请输入有效的订阅地址"));
+    }
+    let name = name.trim();
+    let name = if name.is_empty() { "未命名订阅" } else { name };
+    Ok((name.to_owned(), url.to_owned()))
+}
+
+#[tauri::command]
+pub async fn edit_subscription(
+    id: String,
+    name: String,
+    url: String,
+    shared: tauri::State<'_, Shared>,
+) -> Result<PublicState, String> {
+    let update_lock = SUBSCRIPTION_UPDATE_LOCK
+        .get_or_init(|| Arc::new(Mutex::new(())))
+        .clone();
+    let _update_guard = update_lock.lock().await;
+    let mut url_changed = false;
+    let result = async {
+        let (display_name, url) = normalize_subscription_edit(&name, &url)?;
+        let (current_name, current_url) = {
+            let state = shared.lock().await;
+            let subscription = state
+                .persisted
+                .subscriptions
+                .iter()
+                .find(|item| item.id == id)
+                .ok_or_else(|| anyhow!("订阅不存在"))?;
+            (subscription.name.clone(), subscription.url.clone())
+        };
+        if current_name == display_name && current_url == url {
+            return Ok(());
+        }
+        url_changed = current_url != url;
+        let new_nodes = if url_changed {
+            Some(
+                fetch_nodes(&url)
+                    .await
+                    .map_err(|error| anyhow!("新订阅地址获取失败，已保留原订阅：{error:#}"))?,
+            )
+        } else {
+            None
+        };
+        let mut state = shared.lock().await;
+        let previous_node = state.current_node().ok();
+        let is_current = state.persisted.current_subscription.as_deref() == Some(id.as_str());
+        {
+            let subscription = state
+                .persisted
+                .subscriptions
+                .iter_mut()
+                .find(|item| item.id == id)
+                .ok_or_else(|| anyhow!("订阅不存在"))?;
+            subscription.name = display_name.clone();
+            subscription.url = url;
+            if let Some(nodes) = new_nodes {
+                subscription.nodes = nodes;
+            }
+        }
+        state.bump_generation();
+        state.bump_subscription_revision();
+        if is_current && url_changed {
+            if !migrate_selected_node(&mut state, &id, previous_node.as_ref()) {
+                repair_current_node(&mut state);
+            }
+            let node_changed =
+                node_changed_after_refresh(&previous_node, state.current_node().ok());
+            if node_changed && (state.running || state.persisted.proxy_enabled) {
+                state.restart()?;
+            }
+        }
+        crate::logging::info(&format!("订阅已编辑：{display_name}"));
+        Ok(())
+    }
+    .await;
+    let output = finish(&shared, result).await;
+    let should_refresh = output
+        .as_ref()
+        .is_ok_and(|state| state.last_error.is_none())
+        && url_changed
+        && {
+            let state = shared.lock().await;
+            state.persisted.auto_select
+                && state.persisted.current_subscription.as_deref() == Some(id.as_str())
+        };
+    if should_refresh {
+        return refresh_best_node_impl(&shared).await;
+    }
+    output
+}
+
 #[tauri::command]
 pub async fn select_subscription(
     id: String,
@@ -1961,9 +2056,23 @@ mod tests {
     use super::{
         BACKGROUND_FULL_REFRESH_INTERVAL, ConnectivityState, FAILURE_LIMIT, FULL_DELAY_INTERVAL,
         MAX_CORE_RECOVERY_ATTEMPTS, RECOVERY_COOLDOWN, RefreshAfterUpdate, clamp_update_interval,
-        find_migrated_node_name, full_refresh_due, should_apply_best_node,
-        should_refresh_after_update, validate_proxy_port,
+        find_migrated_node_name, full_refresh_due, normalize_subscription_edit,
+        should_apply_best_node, should_refresh_after_update, validate_proxy_port,
     };
+
+    #[test]
+    fn subscription_edit_normalizes_name_and_validates_url() {
+        assert_eq!(
+            normalize_subscription_edit("  我的订阅  ", " https://example.com/sub ").unwrap(),
+            ("我的订阅".to_owned(), "https://example.com/sub".to_owned())
+        );
+        assert_eq!(
+            normalize_subscription_edit("   ", "http://192.0.2.1/sub").unwrap(),
+            ("未命名订阅".to_owned(), "http://192.0.2.1/sub".to_owned())
+        );
+        assert!(normalize_subscription_edit("名字", "ftp://example.com/sub").is_err());
+        assert!(normalize_subscription_edit("名字", "").is_err());
+    }
 
     #[test]
     fn manual_and_quiet_recovery_updates_keep_full_refresh_behavior() {
