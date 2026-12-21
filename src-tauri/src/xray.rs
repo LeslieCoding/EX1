@@ -1086,7 +1086,7 @@ fn xray_config(node: &Node, port: u16) -> serde_json::Value {
                 "streamSettings": {
                     "method": "websocket",
                     "security": if node.tls { "tls" } else { "none" },
-                    "tlsSettings": { "serverName": node.host, "fingerprint": node.fingerprint, "allowInsecure": node.insecure },
+                    "tlsSettings": { "serverName": node.host, "fingerprint": node.fingerprint },
                     "wsSettings": { "path": node.path, "host": node.host }
                 },
                 "mux": { "enabled": false, "concurrency": -1 }
@@ -1361,6 +1361,17 @@ mod tests {
         assert!(ips.contains(&"geoip:cn"));
         assert!(rules.iter().all(|rule| rule["outboundTag"] == "direct"));
         assert_eq!(config["routing"]["domainStrategy"], "IPIfNonMatch");
+    }
+
+    #[test]
+    fn xray_config_omits_removed_allow_insecure_for_skip_cert_verify_nodes() {
+        let mut node = test_node();
+        node.insecure = true;
+        let config = xray_config(&node, 10808);
+        let tls = &config["outbounds"][0]["streamSettings"]["tlsSettings"];
+        assert!(!tls.as_object().unwrap().contains_key("allowInsecure"));
+        assert_eq!(tls["serverName"], "example.com");
+        assert_eq!(tls["fingerprint"], "chrome");
     }
 
     #[test]
