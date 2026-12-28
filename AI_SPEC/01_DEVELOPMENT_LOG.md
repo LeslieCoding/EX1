@@ -1,5 +1,14 @@
 # EX1 开发与验收记录
 
+## v0.4.18 自动选择/立即选优排除港澳台与国内节点
+
+- 根因：v0.4.15 的 `is_mainland_china_node_name` 将「香港/澳门/台湾/台湾/hk/tw」当作境外标记提前返回 `false`，导致 `🇭🇰 HK香港-1-国内官网：ktm01.com`、`🇭🇰 HK香港-2`、`🇨🇳 TW台湾-01` 等港澳台节点被 `is_auto_selectable_node` 误判为境外节点，进入「自动选择」与「立即选优」的测速候选；KTM 订阅的香港节点延迟最低时即被自动选中。
+- 修复：新增 `is_auto_select_excluded_node_name` = 大陆（`is_mainland_china_node_name`）∪ 大中华区（`is_greater_china_region_node_name`：香港/澳门/澳門/台湾/台灣/臺灣/taiwan/macau/macao/hong kong/hongkong/台北/高雄/台中/台南/🇭🇰/🇲🇴/🇹🇼 及 hk/hkg/tw/mo/mfm 独立 token，先剔除「国内官网/中国官网」说明文字）。`is_auto_selectable_node`、`has_valid_current_node`、Xray/Mihomo 运行期 `current_node()` 统一改用该判定；自动选择开启时当前节点若为港澳台/国内也会被判定无效并重新选优。
+- 手动选择保持全部非订阅信息节点（关闭自动选择后仍可手选港澳台节点）；`CF电信优选*`、`CF官方优选*`、`CF实测*` 豁免及境外节点（JP/SG/US 等）不受影响。
+- 验证：新增/更新 `models.rs` 单测 `auto_select_excludes_greater_china_and_mainland_nodes`、`default_node_skips_information_mainland_and_hong_kong_entries`；`cargo test --offline` 65/65（另 1 项真实核心测试 ignored）、`pnpm web:build`、`pnpm tauri build` 通过。
+- 真机实测（0.4.18 静默覆盖安装，WebView2 CDP 驱动真实应用与界面）：KTM 6 个非信息节点中「开始自动选优」候选节点=4（仅 JP日本-1/JP日本-2/SG新加坡-1/SG新加坡-2，香港 2 个节点不再测速）；`立即选优` 选中 `🇯🇵 JP日本-1`（580ms，4/4 成功）；界面点击「立即选优」候选 4、保持 `🇯🇵 JP日本-2`；界面打开「自动选择」候选 4、保持 `🇯🇵 JP日本-2`；手选 `🇭🇰 HK香港-2` 后点立即选优切到 `🇯🇵 JP日本-1`（509ms）；手选 `🇭🇰 HK香港-1-国内官网：ktm01.com` 后再开自动选择自动切到 `🇯🇵 JP日本-2`（559ms，4/4）；DIY 订阅仍候选 2、保持 `CF实测1(357KB/s)`。测试后恢复 KTM + `🇯🇵 JP日本-2` + 自动选择关闭 + 代理运行，系统代理 `127.0.0.1:10808` 请求 204。
+- 安装包：`EX1_0.4.18_x64-setup.exe`，50,041,054 字节，SHA256 `13d0bf95c25578a210a6c3a48b6fbe406c23ce22316de24d1f8e227e080ca610`。
+
 ## v0.4.17 订阅管理支持编辑订阅
 
 - 订阅列表每个订阅的操作区新增编辑（铅笔）按钮（顺序 编辑/更新/删除）；点击打开编辑订阅对话框，预填当前名称与订阅地址，前端校验名称非空与 http(s) 地址。

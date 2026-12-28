@@ -299,7 +299,46 @@ pub fn is_subscription_info_node_name(name: &str) -> bool {
 }
 
 pub fn is_auto_selectable_node(node: &Node) -> bool {
-    !is_mainland_china_node_name(&node.name) && !is_subscription_info_node_name(&node.name)
+    !is_auto_select_excluded_node_name(&node.name) && !is_subscription_info_node_name(&node.name)
+}
+
+/// 自动选择/立即选优只连接境外节点：大陆、港澳台与回国线路均不参与自动选择。
+pub fn is_auto_select_excluded_node_name(name: &str) -> bool {
+    is_mainland_china_node_name(name) || is_greater_china_region_node_name(name)
+}
+
+fn is_greater_china_region_node_name(name: &str) -> bool {
+    let normalized = name.to_lowercase();
+    let location_name = normalized.replace("国内官网", "").replace("中国官网", "");
+    const GREATER_CHINA_MARKERS: &[&str] = &[
+        "香港",
+        "澳门",
+        "澳門",
+        "台湾",
+        "台灣",
+        "臺灣",
+        "taiwan",
+        "macau",
+        "macao",
+        "hong kong",
+        "hongkong",
+        "台北",
+        "高雄",
+        "台中",
+        "台南",
+        "🇭🇰",
+        "🇲🇴",
+        "🇹🇼",
+    ];
+    if GREATER_CHINA_MARKERS
+        .iter()
+        .any(|marker| location_name.contains(marker))
+    {
+        return true;
+    }
+    location_name
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|token| matches!(token, "hk" | "hkg" | "tw" | "mo" | "mfm"))
 }
 
 pub fn default_node_name(subscription: &Subscription) -> Option<String> {
@@ -409,7 +448,8 @@ pub fn is_mainland_china_node_name(name: &str) -> bool {
 mod tests {
     use super::{
         CoreKind, CorePreference, Node, PersistedState, Subscription, default_node_name,
-        is_mainland_china_node_name, resolve_core,
+        is_auto_select_excluded_node_name, is_auto_selectable_node, is_mainland_china_node_name,
+        resolve_core,
     };
 
     #[test]
@@ -561,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn default_node_skips_information_and_mainland_entries() {
+    fn default_node_skips_information_mainland_and_hong_kong_entries() {
         let subscription = Subscription {
             id: "test".into(),
             name: "test".into(),
@@ -572,11 +612,13 @@ mod tests {
                 node("套餐到期：2026-11-15"),
                 node("上海 01"),
                 node("🇭🇰 HK香港-1-国内官网：example.com"),
+                node("🇭🇰 HK香港-2"),
+                node("🇯🇵 JP日本-1"),
             ],
         };
         assert_eq!(
             default_node_name(&subscription).as_deref(),
-            Some("🇭🇰 HK香港-1-国内官网：example.com")
+            Some("🇯🇵 JP日本-1")
         );
     }
 
@@ -600,5 +642,48 @@ mod tests {
         assert!(!is_mainland_china_node_name("🇨🇳 中国香港"));
         assert!(is_mainland_china_node_name("回国线路"));
         assert!(is_mainland_china_node_name("🇨🇳 回国 上海"));
+    }
+
+    #[test]
+    fn auto_select_excludes_greater_china_and_mainland_nodes() {
+        for excluded in [
+            "🇭🇰 HK香港-1-国内官网：ktm01.com",
+            "🇭🇰 HK香港-2",
+            "香港 01",
+            "HK-02",
+            "🇭🇰 01",
+            "🇨🇳 TW台湾-01",
+            "台湾 01",
+            "🇲🇴 MO澳门-01",
+            "Macau 01",
+            "上海 01",
+            "电信上海",
+            "回国线路",
+            "🇨🇳 回国 上海",
+        ] {
+            assert!(
+                is_auto_select_excluded_node_name(excluded),
+                "{excluded} 不应参与自动选择"
+            );
+        }
+        for allowed in [
+            "🇯🇵 JP日本-1",
+            "🇯🇵 JP日本-2",
+            "🇸🇬 SG新加坡-1",
+            "🇸🇬 SG新加坡-2",
+            "🇸🇬 SG新加坡-01-国内官网：ktm.ooo",
+            "美国 CN2 GIA",
+            "CF电信优选8",
+            "CF官方优选2",
+            "CF实测1(357KB/s)",
+        ] {
+            assert!(
+                !is_auto_select_excluded_node_name(allowed),
+                "{allowed} 应允许参与自动选择"
+            );
+        }
+        assert!(!is_auto_selectable_node(&node("剩余流量：42.86 GB")));
+        assert!(is_auto_selectable_node(&node("🇯🇵 JP日本-2")));
+        assert!(!is_auto_selectable_node(&node("🇭🇰 HK香港-2")));
     }
 }

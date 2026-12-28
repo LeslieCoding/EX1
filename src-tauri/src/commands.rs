@@ -126,7 +126,7 @@ fn has_valid_current_node(state: &RuntimeState) -> bool {
         &node.name == name
             && !crate::models::is_subscription_info_node_name(&node.name)
             && (!state.persisted.auto_select
-                || !crate::models::is_mainland_china_node_name(&node.name))
+                || !crate::models::is_auto_select_excluded_node_name(&node.name))
     })
 }
 

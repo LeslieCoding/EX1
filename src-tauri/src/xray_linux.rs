@@ -248,7 +248,7 @@ impl RuntimeState {
                 Some(&node.name) == self.persisted.current_node.as_ref()
                     && !crate::models::is_subscription_info_node_name(&node.name)
                     && (!self.persisted.auto_select
-                        || !crate::models::is_mainland_china_node_name(&node.name))
+                        || !crate::models::is_auto_select_excluded_node_name(&node.name))
             })
             .cloned()
             .or_else(|| {
